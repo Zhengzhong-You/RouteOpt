@@ -44,7 +44,6 @@ namespace RouteOpt::Application::CVRP {
             outer_bin_len = {0, 0};
             outer_bin_but_keep_len = {0, 0};
         }
-        int min_sorted_b = dir ? -1 : num_buckets_per_vertex;
         for (int b = (dir ? 0 : num_buckets_per_vertex - 1); (dir ? b < num_buckets_per_vertex : b >= 0); (
                  dir ? ++b : --b)) {
             for (auto &comp: dir ? topological_order_forward_ptr->at(b) : topological_order_backward_ptr->at(b)) {
@@ -77,7 +76,7 @@ namespace RouteOpt::Application::CVRP {
                                 : all_backward_buckets[i][b].bucket_arcs, partners);
 
                         if (sig == PRICING_STATE::OUT_OF_MEMORY) {
-                            goto populateBin;
+                            goto QUIT;
                         }
 
                         sig = extendKernel4Exact<std::pair<res_int, int>,
@@ -87,7 +86,7 @@ namespace RouteOpt::Application::CVRP {
                                 : all_backward_buckets[i][b].jump_arcs, partners);
 
                         if (sig == PRICING_STATE::OUT_OF_MEMORY) {
-                            goto populateBin;
+                            goto QUIT;
                         }
                     }
                     valid_num = 0;
@@ -102,21 +101,10 @@ namespace RouteOpt::Application::CVRP {
                 }
             }
             for (int i = 1; i < dim; ++i) sortLabelsInBinByRC<dir>(i, b);
-            min_sorted_b = b;
 
             if (std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - beg).count() > time_limit) {
                 if_exact_labeling_finished = false;
                 goto QUIT;
-            }
-        }
-
-
-    populateBin:
-
-        for (int i = 1; i < dim; ++i) {
-            for (int b = dir ? min_sorted_b + 1 : min_sorted_b - 1; dir ? b < num_buckets_per_vertex : b >= 0;
-                 dir ? ++b : --b) {
-                sortLabelsInBinByRC<dir>(i, b);
             }
         }
 

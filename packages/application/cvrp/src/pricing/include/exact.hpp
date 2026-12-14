@@ -30,13 +30,14 @@ namespace RouteOpt::Application::CVRP {
         }
 
         if (!if_symmetry) {
-        RE_TRY2:
             runLabeling<false, false, false, if_symmetry, PRICING_LEVEL::EXACT>(time_limit);
 
             if (if_short_memory) {
                 reallocateLabel();
                 initializeLabels<if_symmetry>();
-                goto RE_TRY2;
+                cleanAllPointers<false, true>();
+                // Both directions share all_label, so reallocation invalidates the forward labels too.
+                goto RE_TRY;
             }
             if (!if_exact_labeling_finished) {
                 goto QUIT;

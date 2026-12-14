@@ -174,6 +174,7 @@ namespace RouteOpt::Rank1Cuts::RCGetter {
             if (all_label == nullptr)
                 THROW_RUNTIME_ERROR("all_label is nullptr");
             delete[] label_int_space;
+            label_int_space = nullptr;
             size_t constexpr label_int_space_len = MAX_NUM_R1CS_IN_PRICING + MAX_POSSIBLE_NUM_R1CS_FOR_VERTEX;
             label_int_space = new int[label_int_space_len * label_assign];
             size_t cut_map_beg = 0;

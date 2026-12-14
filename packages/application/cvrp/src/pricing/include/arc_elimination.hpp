@@ -68,18 +68,18 @@ namespace RouteOpt::Application::CVRP {
             concatenatePhaseInArcElimination<true, false>();
             if (!if_arc_elimination_succeed) goto QUIT;
             runLabeling<true, true, false, false, PRICING_LEVEL::EXACT>(arc_elimination_time);
-            if (!if_exact_labeling_finished) goto QUIT;
+            if (!if_exact_labeling_finished || if_short_memory) goto QUIT;
             concatenatePhaseInArcElimination<false, false>();
             if (!if_arc_elimination_succeed) goto QUIT;
             runLabeling<false, true, false, false, PRICING_LEVEL::EXACT>(arc_elimination_time);
-            if (!if_exact_labeling_finished) goto QUIT;
+            if (!if_exact_labeling_finished || if_short_memory) goto QUIT;
         } else {
             // Last-half extensions mutate the same buckets used for partner lookup.
             const LabelSnapshot partners(label_array_in_forward_sense, dim, num_buckets_per_vertex);
             concatenatePhaseInArcElimination<true, true>(&partners);
             if (!if_arc_elimination_succeed) goto QUIT;
             runLabeling<true, true, false, true, PRICING_LEVEL::EXACT>(arc_elimination_time, &partners);
-            if (!if_exact_labeling_finished) goto QUIT;
+            if (!if_exact_labeling_finished || if_short_memory) goto QUIT;
         }
     QUIT:
         if (!if_exact_labeling_finished || if_short_memory) if_arc_elimination_succeed = false;

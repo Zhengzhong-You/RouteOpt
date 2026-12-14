@@ -39,6 +39,7 @@ namespace RouteOpt::Application::CVRP {
     inline void CVRP_Pricing::reallocateLabel() {
         try {
             delete[] all_label;
+            all_label = nullptr;
             label_assign *= 2;
             all_label = new Label[label_assign];
             rank1_rc_controller_ref.get().assignLabelMem(all_label, label_assign, &Label::r1c);

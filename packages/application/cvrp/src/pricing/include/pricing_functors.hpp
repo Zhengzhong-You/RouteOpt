@@ -168,8 +168,14 @@ namespace RouteOpt::Application::CVRP {
     template<bool dir>
     void CVRP_Pricing::populateRC2TillThisBinNRC2Bin() {
         for (int i = 1; i < dim; ++i) {
-            for (int b = 0; b < num_buckets_per_vertex; ++b) {
-                sortLabelsInBinByRC<dir>(i, b);
+            if constexpr (dir) {
+                for (int b = 0; b < num_buckets_per_vertex; ++b) {
+                    sortLabelsInBinByRC<true>(i, b);
+                }
+            } else {
+                for (int b = num_buckets_per_vertex - 1; b >= 0; --b) {
+                    sortLabelsInBinByRC<false>(i, b);
+                }
             }
         }
     }
@@ -267,7 +273,7 @@ namespace RouteOpt::Application::CVRP {
             }
             if constexpr (if_last_half) {
                 int concate_bj;
-                int if_state;
+                int if_state = static_cast<int>(CONCATENATE_STATE::FAIL);
                 if constexpr (if_symmetry) {
                     concate_bj = static_cast<int>((resource.resources[0] - tmp_res.resources[0]) / step_size);
                 } else {
