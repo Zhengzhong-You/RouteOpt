@@ -1,4 +1,10 @@
-// RouteOpt - GPL-3.0
+/*
+ * Copyright (c) 2025 Zhengzhong (Ricky) You.
+ * All rights reserved.
+ * Software: RouteOpt
+ * License: GPL-3.0
+ */
+
 #include "native.hpp"
 #include <CbcModel.hpp>
 #include <CoinMpsIO.hpp>
@@ -6,7 +12,9 @@
 #include <filesystem>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <memory>
+#include <mutex>
 
 namespace RouteOpt {
     struct SOLVERenv {};
@@ -16,6 +24,18 @@ namespace RouteOpt {
         std::unique_ptr<CbcModel> ip;
         // OsiClp does not invalidate its row cache after modifyCoefficient().
         std::unique_ptr<CoinPackedMatrix> byRow;
+        // Snapshot of CLP's status array before appending temporary rows (e.g.,
+        // strong-branching probes). Deleting or flipping a nonbasic appended row
+        // leaves CLP with an inconsistent/suboptimal basis; restoring the parent
+        // basis avoids 2-4x wasted dual simplex iterations.
+        std::vector<unsigned char> savedStatus;
+        int savedRows = -1, savedCols = -1;
+        bool restoreAppendedBasis = false;
+        void clearSavedBasis() {
+            savedStatus.clear();
+            savedRows = savedCols = -1;
+            restoreAppendedBasis = false;
+        }
         int integers = 0;
         bool searched = false;
         std::vector<CoinBigIndex> starts;
@@ -84,6 +104,7 @@ namespace RouteOpt {
                 }
                 *nz += len[k];
             }
+            if (beg) sortSparseEntries(n, beg, *nz, ind, v);
             return 0;
         }
         int basisCode(ClpSimplex::Status s) {
@@ -91,6 +112,15 @@ namespace RouteOpt {
             if (s == ClpSimplex::atUpperBound) return -2;
             if (s == ClpSimplex::atLowerBound || s == ClpSimplex::isFixed) return -1;
             return -3;
+        }
+        void warnBarrierRedirectedOnce() {
+            static std::once_flag once;
+            std::call_once(once, []() {
+                std::cerr
+                    << "[RouteOpt][CBC/CLP] Notice: SOLVER_BARRIER is routed to warm-started dual simplex "
+                    << "because CLP's barrier(false) corrupts the simplex basis and standard CLP builds lack "
+                    << "a fast sparse Cholesky. Revisit if a future CLP release fixes and accelerates barrier.\n";
+            });
         }
     }
 
@@ -175,6 +205,7 @@ namespace RouteOpt {
         model->edit();
         auto &osi = model->osi();
         int first = osi.getNumCols();
+        model->clearSavedBasis();
         model->byRow.reset();
         if ((!lb || !obj) && int(model->zeros.size()) < n) model->zeros.resize(n);
         if (!ub && int(model->infinity.size()) < n) model->infinity.resize(n, COIN_DBL_MAX);
@@ -192,7 +223,19 @@ namespace RouteOpt {
         model->edit();
         auto &osi = model->osi();
         int first = osi.getNumRows();
+        int cols = osi.getNumCols();
         model->byRow.reset();
+        if (!(model->savedRows == first && model->savedCols == cols && !model->savedStatus.empty())) {
+            auto &lp = model->lp();
+            if (!model->integers && lp.statusExists() && lp.statusArray()) {
+                model->savedStatus.assign(lp.statusArray(), lp.statusArray() + cols + first);
+                model->savedRows = first;
+                model->savedCols = cols;
+            } else {
+                model->clearSavedBasis();
+            }
+        }
+        model->restoreAppendedBasis = false;
         std::vector<double> lo(n), hi(n);
         rowBounds(n, s, rhs, COIN_DBL_MAX, lo, hi);
         osi.addRows(n, model->sparseStarts(n, nz, beg), ind, val, lo.data(), hi.data());
@@ -206,6 +249,7 @@ namespace RouteOpt {
         int nc = osi.getNumCols();
         if (i < 0 || n < 0 || i > nc-n) return -1;
         model->edit();
+        model->clearSavedBasis();
         // CBC caches branching objects by column index across searches.
         if (model->ip) model->ip->deleteObjects(false);
         model->kind.resize(nc, 'C');
@@ -249,6 +293,7 @@ namespace RouteOpt {
             }
             model->kind.resize(model->integers ? next : 0);
         }
+        model->clearSavedBasis();
         model->byRow.reset();
         model->osi().deleteCols(n, ids);
         return 0;
@@ -258,7 +303,22 @@ namespace RouteOpt {
         if (n) {
             model->edit();
             model->byRow.reset();
+            bool onlyAppended = !model->savedStatus.empty();
+            for (int k = 0; onlyAppended && k < n; ++k) {
+                if (ids[k] < model->savedRows) onlyAppended = false;
+            }
             model->osi().deleteRows(n, ids);
+            if (!onlyAppended) {
+                model->clearSavedBasis();
+            } else {
+                auto &lp = model->lp();
+                if (lp.numberRows() == model->savedRows && lp.numberColumns() == model->savedCols &&
+                    static_cast<int>(model->savedStatus.size()) == model->savedCols + model->savedRows) {
+                    lp.createStatus();
+                    std::memcpy(lp.statusArray(), model->savedStatus.data(), model->savedStatus.size());
+                    model->restoreAppendedBasis = false;
+                }
+            }
         }
         return 0;
     }
@@ -280,7 +340,15 @@ namespace RouteOpt {
         available = false;
         model->edit();
         model->byRow.reset();
-        for (int k = 0; k < n; ++k) model->osi().modifyCoefficient(rows[k], cols[k], v[k]);
+        bool touchedAppended = false;
+        for (int k = 0; k < n; ++k) {
+            if (!model->savedStatus.empty()) {
+                if (rows[k] < model->savedRows) model->clearSavedBasis();
+                else touchedAppended = true;
+            }
+            model->osi().modifyCoefficient(rows[k], cols[k], v[k]);
+        }
+        if (touchedAppended && !model->savedStatus.empty()) model->restoreAppendedBasis = true;
         return 0;
     }
     int Solver::getCoeff(int i, int j, double &v) const {
@@ -290,6 +358,7 @@ namespace RouteOpt {
     int Solver::changeObj(int i, int n, double *v) {
         available = false;
         model->edit();
+        model->clearSavedBasis();
         for (int k = 0; k < n; ++k) model->osi().setObjCoeff(i+k, v[k]);
         return 0;
     }
@@ -300,6 +369,7 @@ namespace RouteOpt {
     int Solver::setModelSense(int v) {
         available = false;
         model->edit();
+        model->clearSavedBasis();
         model->osi().setObjSense(v);
         return 0;
     }
@@ -308,6 +378,10 @@ namespace RouteOpt {
         model->edit();
         for (int k = 0; k < n; ++k)
             model->osi().setRowBounds(i+k, s[k] == '<' ? -COIN_DBL_MAX : rhs[k], s[k] == '>' ? COIN_DBL_MAX : rhs[k]);
+        if (!model->savedStatus.empty()) {
+            if (i < model->savedRows) model->clearSavedBasis();
+            else model->restoreAppendedBasis = true;
+        }
         return 0;
     }
     int Solver::getRhs(int i, int n, double *v) const {
@@ -331,6 +405,7 @@ namespace RouteOpt {
     int Solver::setColLower(int j, double v) {
         available = false;
         model->edit();
+        model->clearSavedBasis();
         double hi;
         ROUTEOPT_CHECK(getColUpper(j, &hi));
         model->setBounds(j, v, hi);
@@ -339,6 +414,7 @@ namespace RouteOpt {
     int Solver::setColUpper(int j, double v) {
         available = false;
         model->edit();
+        model->clearSavedBasis();
         double lo;
         ROUTEOPT_CHECK(getColLower(j, &lo));
         model->setBounds(j, lo, v);
@@ -356,14 +432,32 @@ namespace RouteOpt {
             }
             lastMethod = method;
             if (options.seconds < SOLVER_INFINITY) lp.setMaximumWallSeconds(options.seconds);
-            if (method == SOLVER_BARRIER) {
-                lp.barrier(options.crossover != SOLVER_CROSSOVER_DOWN);
-                if (!lp.isProvenOptimal() && lp.status() != 3 && lp.status() != 5) lp.dual();
-            } else if (method == SOLVER_PRIMAL_SIMPLEX) lp.primal();
+            // Route SOLVER_BARRIER to dual simplex in CLP for both correctness and speed:
+            // 1) ClpSimplex::barrier(false) leaves no valid simplex basis and may stop
+            //    without setting an optimal status, causing a follow-up dual() to report
+            //    false primal infeasibility.
+            // 2) Standard CLP builds lack an external sparse Cholesky (e.g., WSMP/MUMPS),
+            //    so barrier(true) is much slower than warm-started dual simplex on CG and
+            //    strong-branching LPs and discards the reusable basis.
+            if (method == SOLVER_BARRIER) warnBarrierRedirectedOnce();
+            if (model->restoreAppendedBasis) {
+                model->restoreAppendedBasis = false;
+                const int nr = lp.numberRows(), nc = lp.numberColumns();
+                if (!model->savedStatus.empty() && nc == model->savedCols && nr >= model->savedRows &&
+                    static_cast<int>(model->savedStatus.size()) == model->savedCols + model->savedRows) {
+                    lp.createStatus();
+                    std::memcpy(lp.statusArray(), model->savedStatus.data(), model->savedStatus.size());
+                    for (int r = model->savedRows; r < nr; ++r) lp.setRowStatus(r, ClpSimplex::basic);
+                }
+            }
+            if (method == SOLVER_PRIMAL_SIMPLEX) lp.primal();
             else lp.dual();
-            if (lp.isProvenOptimal()) { status = SOLVER_OPTIMAL; available = true; }
-            else if (lp.secondaryStatus() == 11) status = SOLVER_INF_OR_UNBD;
-            else if (lp.isProvenPrimalInfeasible()) status = SOLVER_MIP_INFEASIBLE;
+            available = lp.isProvenOptimal();
+            if (available) status = SOLVER_OPTIMAL;
+            else if (lp.secondaryStatus() == 11) {
+                status = allFiniteBounds(lp.numberColumns(), lp.columnLower(), lp.columnUpper(), COIN_DBL_MAX)
+                         ? SOLVER_MIP_INFEASIBLE : SOLVER_INF_OR_UNBD;
+            } else if (lp.isProvenPrimalInfeasible()) status = SOLVER_MIP_INFEASIBLE;
             else if (lp.isProvenDualInfeasible()) status = SOLVER_UNBOUNDED;
             else if (lp.secondaryStatus() == 9) status = SOLVER_TIME_LIMIT;
             else if (lp.status() == 4) status = SOLVER_NUMERIC;
@@ -454,6 +548,7 @@ namespace RouteOpt {
         return 0;
     }
     int Solver::setVBasis(int i, int n, int *v) {
+        model->clearSavedBasis();
         auto &lp = model->lp();
         if (!lp.statusExists()) lp.createStatus();
         for (int k = 0; k < n; ++k)
@@ -462,6 +557,7 @@ namespace RouteOpt {
         return 0;
     }
     int Solver::setCBasis(int i, int n, int *v) {
+        model->clearSavedBasis();
         auto &lp = model->lp();
         if (!lp.statusExists()) lp.createStatus();
         for (int k = 0; k < n; ++k)

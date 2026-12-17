@@ -75,6 +75,10 @@ class SingletonColumnsTest(unittest.TestCase):
     def test_existing_small_instance(self):
         self.check_solution(APP / "instance/P-n20-k2.vrp", 216)
 
+    def test_strong_branching(self):
+        # CLP used to report a feasible branch LP as infeasible after barrier without crossover.
+        self.check_solution(APP / "tests/data/A-n37-k6.vrp", 949, timeout=900)
+
     def test_enumeration_cut_buffers(self):
         self.check_solution(APP / "tests/data/XML20_3253_21.vrp", 4074,
                             "-u", "4075", timeout=900)

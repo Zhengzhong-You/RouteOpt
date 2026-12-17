@@ -1,4 +1,10 @@
-// RouteOpt - GPL-3.0
+/*
+ * Copyright (c) 2025 Zhengzhong (Ricky) You.
+ * All rights reserved.
+ * Software: RouteOpt
+ * License: GPL-3.0
+ */
+
 #include "native.hpp"
 #include <Mindopt.h>
 #include <cstdlib>
@@ -83,6 +89,7 @@ namespace RouteOpt {
         // Verify nonoptimal barrier results on ill-conditioned branch LPs with a fresh basis.
         if (!mip && method == SOLVER_BARRIER && code != MDO_OPTIMAL &&
             code != MDO_TIME_LIMIT && code != MDO_INTERRUPTED) {
+            settingsChanged = true;  // Restore the requested method and target on the next solve.
             ROUTEOPT_CHECK(MDOreset(p, 0));
             ROUTEOPT_CHECK(MDOsetintparam(env, MDO_INT_PAR_METHOD, SOLVER_DUAL_SIMPLEX));
             ROUTEOPT_CHECK(MDOsetintparam(env, MDO_INT_PAR_SOLUTION_TARGET, 0));
@@ -93,7 +100,20 @@ namespace RouteOpt {
             case MDO_OPTIMAL: status = SOLVER_OPTIMAL; break;
             case MDO_INFEASIBLE: status = SOLVER_MIP_INFEASIBLE; break;
             case MDO_UNBOUNDED: status = SOLVER_UNBOUNDED; break;
-            case MDO_INF_OR_UBD: status = SOLVER_INF_OR_UNBD; break;
+            case MDO_INF_OR_UBD: {
+                int nc = 0;
+                ROUTEOPT_CHECK(MDOgetintattr(p, MDO_INT_ATTR_NUM_VARS, &nc));
+                std::vector<double> lo(nc), hi(nc);
+                std::vector<char> types(mip ? nc : 0);
+                if (nc) {
+                    ROUTEOPT_CHECK(MDOgetdblattrarray(p, MDO_DBL_ATTR_LB, 0, nc, lo.data()));
+                    ROUTEOPT_CHECK(MDOgetdblattrarray(p, MDO_DBL_ATTR_UB, 0, nc, hi.data()));
+                    if (mip) ROUTEOPT_CHECK(MDOgetcharattrarray(p, MDO_CHAR_ATTR_VTYPE, 0, nc, types.data()));
+                }
+                status = allFiniteBounds(nc, lo.data(), hi.data(), MDO_INFINITY, mip ? types.data() : nullptr)
+                         ? SOLVER_MIP_INFEASIBLE : SOLVER_INF_OR_UNBD;
+                break;
+            }
             case MDO_TIME_LIMIT: status = SOLVER_TIME_LIMIT; break;
             case MDO_SUB_OPTIMAL: status = SOLVER_SUBOPTIMAL; break;
             default: status = SOLVER_INTERRUPTED;
@@ -131,10 +151,14 @@ namespace RouteOpt {
     int Solver::delConstraints(int n, int *ids) { return n ? MDOdelconstrs(model, n, ids) : 0; }
     int Solver::delVars(int n, int *ids) { return n ? MDOdelvars(model, n, ids) : 0; }
     int Solver::getConstraints(int *nz, int *beg, int *ind, double *val, int i, int n) const {
-        return MDOgetconstrs(model, nz, beg, ind, val, i, n);
+        ROUTEOPT_CHECK(MDOgetconstrs(model, nz, beg, ind, val, i, n));
+        sortSparseEntries(n, beg, *nz, ind, val);
+        return 0;
     }
     int Solver::getVars(int *nz, int *beg, int *ind, double *val, int i, int n) const {
-        return MDOgetvars(model, nz, beg, ind, val, i, n);
+        ROUTEOPT_CHECK(MDOgetvars(model, nz, beg, ind, val, i, n));
+        sortSparseEntries(n, beg, *nz, ind, val);
+        return 0;
     }
     int Solver::changeCoeffs(int n, int *rows, int *cols, double *val) {
         return MDOchgcoeffs(model, n, rows, cols, val);

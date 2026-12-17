@@ -1,4 +1,10 @@
-// RouteOpt - GPL-3.0
+/*
+ * Copyright (c) 2025 Zhengzhong (Ricky) You.
+ * All rights reserved.
+ * Software: RouteOpt
+ * License: GPL-3.0
+ */
+
 #include "native.hpp"
 #include <filesystem>
 
@@ -70,7 +76,20 @@ namespace RouteOpt {
             case COPT_STATUS_OPTIMAL: status = SOLVER_OPTIMAL; break;
             case COPT_STATUS_INFEASIBLE: status = SOLVER_MIP_INFEASIBLE; break;
             case COPT_STATUS_UNBOUNDED: status = SOLVER_UNBOUNDED; break;
-            case COPT_STATUS_INF_OR_UNB: status = SOLVER_INF_OR_UNBD; break;
+            case COPT_STATUS_INF_OR_UNB: {
+                int nc = 0;
+                ROUTEOPT_CHECK(COPT_GetIntAttr(p, COPT_INTATTR_COLS, &nc));
+                std::vector<double> lo(nc), hi(nc);
+                std::vector<char> types(mip ? nc : 0);
+                if (nc) {
+                    ROUTEOPT_CHECK(COPT_GetColInfo(p, COPT_DBLINFO_LB, nc, nullptr, lo.data()));
+                    ROUTEOPT_CHECK(COPT_GetColInfo(p, COPT_DBLINFO_UB, nc, nullptr, hi.data()));
+                    if (mip) ROUTEOPT_CHECK(COPT_GetColType(p, nc, nullptr, types.data()));
+                }
+                status = allFiniteBounds(nc, lo.data(), hi.data(), COPT_INFINITY, mip ? types.data() : nullptr)
+                         ? SOLVER_MIP_INFEASIBLE : SOLVER_INF_OR_UNBD;
+                break;
+            }
             case COPT_STATUS_TIMEOUT: status = SOLVER_TIME_LIMIT; break;
             case COPT_STATUS_IMPRECISE:
             case COPT_STATUS_NUMERICAL: status = SOLVER_NUMERIC; break;
@@ -179,6 +198,7 @@ namespace RouteOpt {
             if (!beg) return 0;
             std::vector<int> starts(n+1);
             ROUTEOPT_CHECK(query(p, n, ids.data(), starts.data(), nullptr, ind, v, *nz, nz));
+            sortSparseEntries(n, starts.data(), *nz, ind, v);
             std::copy_n(starts.begin(), n, beg);
             return 0;
         }
@@ -225,6 +245,11 @@ namespace RouteOpt {
         std::vector<int> cols(nc), rows(nr);
         ROUTEOPT_CHECK(COPT_GetBasis(model, cols.data(), rows.data()));
         ROUTEOPT_CHECK(writeBasis(rows, false, i, n, v));
+        // A nonbasic <= row is at its upper bound in COPT.
+        std::vector<double> lower(n);
+        ROUTEOPT_CHECK(COPT_GetRowInfo(model, COPT_DBLINFO_LB, n, indices(i, n).data(), lower.data()));
+        for (int k = 0; k < n; ++k)
+            if (v[k] == -1 && lower[k] <= -COPT_INFINITY) rows[i+k] = COPT_BASIS_UPPER;
         return COPT_SetBasis(model, cols.data(), rows.data());
     }
 }

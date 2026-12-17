@@ -7,6 +7,7 @@
 
 #include "native.hpp"
 #include <ilcplex/cplexx.h>
+#include <cmath>
 #include <limits>
 
 namespace RouteOpt {
@@ -103,19 +104,34 @@ namespace RouteOpt {
             case CPX_STAT_OPTIMAL:
             case CPXMIP_OPTIMAL:
             case CPXMIP_OPTIMAL_TOL: status = SOLVER_OPTIMAL; break;
+            // The unscaled solution is available, but is not a proof for pruning.
+            case CPX_STAT_OPTIMAL_INFEAS:
+            case CPXMIP_OPTIMAL_INFEAS: status = SOLVER_SUBOPTIMAL; break;
             case CPX_STAT_INFEASIBLE:
             case CPXMIP_INFEASIBLE: status = SOLVER_MIP_INFEASIBLE; break;
             case CPX_STAT_UNBOUNDED:
             case CPXMIP_UNBOUNDED: status = SOLVER_UNBOUNDED; break;
             case CPX_STAT_INForUNBD:
-            case CPXMIP_INForUNBD: status = SOLVER_INF_OR_UNBD; break;
+            case CPXMIP_INForUNBD: {
+                const int nc = CPXgetnumcols(env, p);
+                std::vector<double> lo(nc), hi(nc);
+                std::vector<char> types(mip ? nc : 0);
+                if (nc) {
+                    ROUTEOPT_CHECK(CPXgetlb(env, p, lo.data(), 0, nc - 1));
+                    ROUTEOPT_CHECK(CPXgetub(env, p, hi.data(), 0, nc - 1));
+                    if (mip) ROUTEOPT_CHECK(CPXgetctype(env, p, types.data(), 0, nc - 1));
+                }
+                status = allFiniteBounds(nc, lo.data(), hi.data(), CPX_INFBOUND, mip ? types.data() : nullptr)
+                         ? SOLVER_MIP_INFEASIBLE : SOLVER_INF_OR_UNBD;
+                break;
+            }
             case CPX_STAT_ABORT_TIME_LIM:
             case CPXMIP_TIME_LIM_FEAS:
             case CPXMIP_TIME_LIM_INFEAS: status = SOLVER_TIME_LIMIT; break;
             case CPX_STAT_NUM_BEST: status = SOLVER_NUMERIC; break;
             default: status = SOLVER_INTERRUPTED;
         }
-        available = status == SOLVER_OPTIMAL || code == CPXMIP_TIME_LIM_FEAS;
+        available = status == SOLVER_OPTIMAL || status == SOLVER_SUBOPTIMAL || code == CPXMIP_TIME_LIM_FEAS;
         if (available && options.cutoff != SOLVER_INFINITY) {
             double obj;
             ROUTEOPT_CHECK(CPXgetobjval(env, p, &obj));
@@ -177,12 +193,50 @@ namespace RouteOpt {
         return CPXgetcoef(env, model, row, col, &value);
     }
 
+    namespace {
+        int poolIndex(CPXENVptr env, CPXLPptr p, int sol) {
+            const int count = CPXgetsolnpoolnumsolns(env, p);
+            if (sol < 0 || sol >= count) return -2;
+            if (sol == 0) return CPX_INCUMBENT_ID;
+            const int nc = CPXgetnumcols(env, p);
+            double incObj = 0;
+            if (CPXgetobjval(env, p, &incObj)) return -2;
+            std::vector<double> incX, candX;
+            int incSlot = 0;
+            for (int k = 0; k < count; ++k) {
+                double obj = 0;
+                if (CPXgetsolnpoolobjval(env, p, k, &obj) ||
+                    std::abs(obj - incObj) > 1e-9 * (1.0 + std::abs(incObj)))
+                    continue;
+                if (!nc) { incSlot = k; break; }
+                if (incX.empty()) {
+                    incX.resize(nc);
+                    candX.resize(nc);
+                    if (CPXgetx(env, p, incX.data(), 0, nc - 1)) return -2;
+                }
+                if (CPXgetsolnpoolx(env, p, k, candX.data(), 0, nc - 1)) continue;
+                bool same = true;
+                for (int j = 0; j < nc; ++j) {
+                    if (std::abs(incX[j] - candX[j]) > 1e-7) { same = false; break; }
+                }
+                if (same) { incSlot = k; break; }
+            }
+            return sol == incSlot ? 0 : sol;
+        }
+    }
+
     int Solver::getObjFromPool(int sol, double *valueP) const {
-        return CPXgetsolnpoolobjval(env, model, sol, valueP);
+        if (!available) return -1;
+        if (!isMip(env, model) || sol == 0) return sol == 0 ? getObjVal(valueP) : -1;
+        const int slot = poolIndex(env, model, sol);
+        return slot == -2 ? -1 : CPXgetsolnpoolobjval(env, model, slot, valueP);
     }
 
     int Solver::getSolFromPool(int i, int first, int len, double *values) const {
-        return CPXgetsolnpoolx(env, model, i, values, first, first + len - 1);
+        if (!available) return -1;
+        if (!isMip(env, model) || i == 0) return i == 0 ? getX(first, len, values) : -1;
+        const int slot = poolIndex(env, model, i);
+        return slot == -2 ? -1 : CPXgetsolnpoolx(env, model, slot, values, first, first + len - 1);
     }
 
     int Solver::getSolCount(int *v) const {
@@ -276,6 +330,7 @@ namespace RouteOpt {
             if (!beg) return 0;
             std::vector<I> offsets(n);
             ROUTEOPT_CHECK(query(e, p, &count, offsets.data(), ind, val, *nz, &surplus, i, i+n-1));
+            sortSparseEntries(n, offsets.data(), count, ind, val);
             std::copy(offsets.begin(), offsets.end(), beg);
             return 0;
         }

@@ -1,7 +1,15 @@
-// RouteOpt - GPL-3.0
+/*
+ * Copyright (c) 2025 Zhengzhong (Ricky) You.
+ * All rights reserved.
+ * Software: RouteOpt
+ * License: GPL-3.0
+ */
+
 #include "native.hpp"
 #include <Highs.h>
+#include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 
@@ -19,6 +27,20 @@ namespace RouteOpt {
         // original bounds when a restricted master is relaxed back to an LP.
         struct Bounds { double lower, upper; };
         std::vector<std::optional<Bounds>> binary;
+
+        // Snapshot of the last valid simplex basis taken immediately before
+        // appending constraints. Removing a nonbasic temporary row (e.g., a
+        // strong-branching probe row in processLPTesting) invalidates HiGHS's
+        // basis; restoring this snapshot when only appended rows are removed
+        // avoids cold restarts on subsequent probes.
+        HighsBasis savedBasis;
+        int savedRows = -1, savedCols = -1;
+        bool restoreAppendedBasis = false;
+        void clearSavedBasis() {
+            savedBasis.valid = false;
+            savedRows = savedCols = -1;
+            restoreAppendedBasis = false;
+        }
     };
 
     inline int check(HighsStatus result) { return result == HighsStatus::kError ? -1 : 0; }
@@ -52,6 +74,16 @@ namespace RouteOpt {
             return 0;
         }
 
+        void warnBarrierRedirectedOnce() {
+            static std::once_flag once;
+            std::call_once(once, []() {
+                std::cerr
+                    << "[RouteOpt][HiGHS] Notice: SOLVER_BARRIER is routed to warm-started dual simplex "
+                    << "because HiGHS's default IPM (IPX) discards the simplex basis and is significantly "
+                    << "slower on repeated CG and strong-branching LPs. Revisit if a future HiGHS release "
+                    << "makes barrier competitive here.\n";
+            });
+        }
     }
 
     int Solver::loadEnv(const char *log) { env = new SOLVERenv{log ? log : ""}; return 0; }
@@ -107,8 +139,23 @@ namespace RouteOpt {
         std::vector<double> lower(n), upper(n);
         ROUTEOPT_CHECK(highsRowBounds(n, senses, rhs, lower, upper));
         int first = model->lp().num_row_;
+        int cols = model->lp().num_col_;
+        if (!(model->savedBasis.valid && model->savedRows == first && model->savedCols == cols)) {
+            const auto &basis = model->highs.getBasis();
+            if (!model->lp().isMip() && basis.valid) {
+                model->savedBasis = basis;
+                model->savedRows = first;
+                model->savedCols = cols;
+            } else {
+                model->clearSavedBasis();
+            }
+        }
+        model->restoreAppendedBasis = false;
         available = false;
-        ROUTEOPT_CHECK(check(model->highs.addRows(n, lower.data(), upper.data(), nz, beg, ind, val)));
+        if (check(model->highs.addRows(n, lower.data(), upper.data(), nz, beg, ind, val))) {
+            model->clearSavedBasis();
+            return -1;
+        }
         if (names) for (int i = 0; i < n; ++i)
             if (names[i]) ROUTEOPT_CHECK(check(model->highs.passRowName(first+i, names[i])));
         return 0;
@@ -126,6 +173,7 @@ namespace RouteOpt {
                 if (types[i] == SOLVER_BINARY) infinity[i] = 1;
         }
         int first = model->lp().num_col_;
+        model->clearSavedBasis();
         available = false;
         ROUTEOPT_CHECK(check(model->highs.addCols(n, obj ? obj : zeros.data(), lb ? lb : zeros.data(),
                                                   ub ? ub : infinity.data(), nz, beg, ind, val)));
@@ -145,6 +193,7 @@ namespace RouteOpt {
             else if (types[i] == SOLVER_INTEGER || types[i] == SOLVER_BINARY) kind[i] = HighsVarType::kInteger;
             else return -1;
         }
+        model->clearSavedBasis();
         available = false;
         auto &binary = model->binary;
         if (!binary.empty() || std::find(types, types+n, SOLVER_BINARY) != types+n) {
@@ -168,12 +217,31 @@ namespace RouteOpt {
 
     int Solver::delConstraints(int n, int *indices) {
         available = false;
-        return n ? check(model->highs.deleteRows(n, indices)) : 0;
+        if (!n) return 0;
+        bool onlyAppended = model->savedBasis.valid;
+        if (onlyAppended) {
+            for (int k = 0; k < n; ++k) {
+                if (indices[k] < model->savedRows) {
+                    onlyAppended = false;
+                    break;
+                }
+            }
+        }
+        ROUTEOPT_CHECK(check(model->highs.deleteRows(n, indices)));
+        if (!onlyAppended) {
+            model->clearSavedBasis();
+        } else if (model->lp().num_row_ == model->savedRows && model->lp().num_col_ == model->savedCols) {
+            model->restoreAppendedBasis = false;
+            if (!model->highs.getBasis().valid && check(model->highs.setBasis(model->savedBasis)))
+                model->clearSavedBasis();
+        }
+        return 0;
     }
 
     int Solver::delVars(int n, int *indices) {
         available = false;
         if (!n) return 0;
+        model->clearSavedBasis();
         auto &binary = model->binary;
         if (binary.empty()) return check(model->highs.deleteCols(n, indices));
         std::vector<int> mask(binary.size());
@@ -191,13 +259,17 @@ namespace RouteOpt {
     int Solver::getConstraints(int *nz, int *beg, int *ind, double *val, int start, int len) const {
         int n;
         if (!len) { *nz = 0; return 0; }
-        return check(model->highs.getRows(start, start+len-1, n, nullptr, nullptr, *nz, beg, ind, val));
+        ROUTEOPT_CHECK(check(model->highs.getRows(start, start+len-1, n, nullptr, nullptr, *nz, beg, ind, val)));
+        sortSparseEntries(len, beg, *nz, ind, val);
+        return 0;
     }
 
     int Solver::getVars(int *nz, int *beg, int *ind, double *val, int start, int len) const {
         int n;
         if (!len) { *nz = 0; return 0; }
-        return check(model->highs.getCols(start, start+len-1, n, nullptr, nullptr, nullptr, *nz, beg, ind, val));
+        ROUTEOPT_CHECK(check(model->highs.getCols(start, start+len-1, n, nullptr, nullptr, nullptr, *nz, beg, ind, val)));
+        sortSparseEntries(len, beg, *nz, ind, val);
+        return 0;
     }
 
     int Solver::getCoeff(int row, int col, double &v) const {
@@ -206,8 +278,15 @@ namespace RouteOpt {
 
     int Solver::changeCoeffs(int n, int *rows, int *cols, double *val) {
         available = false;
-        for (int i = 0; i < n; ++i)
+        bool touchedAppended = false;
+        for (int i = 0; i < n; ++i) {
+            if (model->savedBasis.valid) {
+                if (rows[i] < model->savedRows) model->clearSavedBasis();
+                else touchedAppended = true;
+            }
             ROUTEOPT_CHECK(check(model->highs.changeCoeff(rows[i], cols[i], val[i])));
+        }
+        if (touchedAppended && model->savedBasis.valid) model->restoreAppendedBasis = true;
         return 0;
     }
 
@@ -236,7 +315,12 @@ namespace RouteOpt {
         std::vector<double> lo(len), hi(len);
         ROUTEOPT_CHECK(highsRowBounds(len, senses, rhs, lo, hi));
         available = false;
-        return check(model->highs.changeRowsBounds(first, first+len-1, lo.data(), hi.data()));
+        ROUTEOPT_CHECK(check(model->highs.changeRowsBounds(first, first+len-1, lo.data(), hi.data())));
+        if (model->savedBasis.valid) {
+            if (first < model->savedRows) model->clearSavedBasis();
+            else model->restoreAppendedBasis = true;
+        }
+        return 0;
     }
 
     int Solver::getObj(int first, int len, double *v) const {
@@ -245,18 +329,22 @@ namespace RouteOpt {
 
     int Solver::changeObj(int first, int len, double *v) {
         available = false;
-        return len ? check(model->highs.changeColsCost(first, first+len-1, v)) : 0;
+        if (!len) return 0;
+        model->clearSavedBasis();
+        return check(model->highs.changeColsCost(first, first+len-1, v));
     }
 
     int Solver::setModelSense(int v) {
         if (v != SOLVER_MIN_SENSE && v != SOLVER_MAX_SENSE) return -1;
         available = false;
+        model->clearSavedBasis();
         return check(model->highs.changeObjectiveSense(static_cast<ObjSense>(v)));
     }
 
     int Solver::setColLower(int i, double v) {
         if (!valid(i, 1, model->lp().num_col_)) return -1;
         available = false;
+        model->clearSavedBasis();
         if (!model->binary.empty() && model->binary[i]) {
             model->binary[i]->lower = v;
             v = std::max(0., v);
@@ -267,6 +355,7 @@ namespace RouteOpt {
     int Solver::setColUpper(int i, double v) {
         if (!valid(i, 1, model->lp().num_col_)) return -1;
         available = false;
+        model->clearSavedBasis();
         if (!model->binary.empty() && model->binary[i]) {
             model->binary[i]->upper = v;
             v = std::min(1., v);
@@ -291,8 +380,19 @@ namespace RouteOpt {
     int Solver::solve(int method) const {
         auto &highs = model->highs;
         bool mip = model->lp().isMip();
+        // Route SOLVER_BARRIER to warm-started dual simplex in HiGHS:
+        // 1) Standard HiGHS builds use single-threaded IPX (no HiPO) for "ipm",
+        //    which cannot warm-start from the simplex basis and discards it when
+        //    crossover is disabled. On RouteOpt's repeated CG phase entries and
+        //    strong-branching LP probes, IPX accounted for 80-92% of total solve
+        //    time (4.5x-10x slower end-to-end than warm-started dual simplex).
+        // 2) Keep SOLVER_PRIMAL_SIMPLEX on simplex_strategy=4 (primal simplex),
+        //    which outperforms dual simplex on column-generation column additions.
+        if (!mip && method == SOLVER_BARRIER) warnBarrierRedirectedOnce();
+        const int effectiveMethod = mip ? MIP_METHOD
+            : (method == SOLVER_PRIMAL_SIMPLEX ? SOLVER_PRIMAL_SIMPLEX : SOLVER_DUAL_SIMPLEX);
         auto set = [&](const char *key, auto v) { return check(highs.setOptionValue(key, v)); };
-        if (settingsChanged || lastMethod != (mip ? MIP_METHOD : method)) {
+        if (settingsChanged || lastMethod != effectiveMethod) {
             ROUTEOPT_CHECK(set("output_flag", options.output != 0));
             if (!env->log.empty()) ROUTEOPT_CHECK(set("log_file", env->log));
             ROUTEOPT_CHECK(set("threads", options.threads));
@@ -301,25 +401,55 @@ namespace RouteOpt {
             ROUTEOPT_CHECK(set("mip_feasibility_tolerance", options.integrality));
             ROUTEOPT_CHECK(set("mip_rel_gap", options.gap));
             ROUTEOPT_CHECK(set("allow_unbounded_or_infeasible", !options.rays));
-            // Explicitly choosing simplex or IPM would solve the LP relaxation of a MIP.
-            ROUTEOPT_CHECK(set("solver", mip ? "choose" : method == SOLVER_BARRIER ? "ipm" : "simplex"));
-            ROUTEOPT_CHECK(set("simplex_strategy", method == SOLVER_PRIMAL_SIMPLEX ? 4 : 1));
-            ROUTEOPT_CHECK(set("run_crossover", options.crossover == SOLVER_CROSSOVER_DOWN ? "off" : "on"));
+            // Explicitly choosing simplex would solve the LP relaxation of a MIP.
+            ROUTEOPT_CHECK(set("solver", mip ? "choose" : "simplex"));
+            ROUTEOPT_CHECK(set("simplex_strategy", effectiveMethod == SOLVER_PRIMAL_SIMPLEX ? 4 : 1));
             settingsChanged = false;
-            lastMethod = mip ? MIP_METHOD : method;
+            lastMethod = effectiveMethod;
+        }
+        if (!mip && model->restoreAppendedBasis) {
+            model->restoreAppendedBasis = false;
+            const auto &lp = model->lp();
+            if (model->savedBasis.valid && lp.num_col_ == model->savedCols && lp.num_row_ >= model->savedRows) {
+                // Modifying temporary appended rows (e.g., flipping a strong-branching
+                // row from =0 to =1) leaves the previous probe's basis far from the
+                // parent optimum; restart from the dual-feasible parent basis with
+                // appended row slacks basic.
+                HighsBasis basis = model->savedBasis;
+                basis.row_status.resize(lp.num_row_, HighsBasisStatus::kBasic);
+                if (check(highs.setBasis(basis))) model->clearSavedBasis();
+            }
         }
         ROUTEOPT_CHECK(check(highs.run()));
-        // Without crossover, IPM can stop with an imprecise solution on a branch LP.
-        if (!mip && method == SOLVER_BARRIER && highs.getModelStatus() == HighsModelStatus::kUnknown) {
-            settingsChanged = true;
-            ROUTEOPT_CHECK(set("solver", "simplex"));
-            ROUTEOPT_CHECK(check(highs.run()));
+        // If warm-started simplex ever returns an indeterminate status on an
+        // ill-conditioned LP, retry once from a clean solver state.
+        if (!mip && highs.getModelStatus() == HighsModelStatus::kUnknown) {
+            ROUTEOPT_CHECK(check(highs.clearSolver()));
+            if (!mip && model->restoreAppendedBasis) {
+            model->restoreAppendedBasis = false;
+            const auto &lp = model->lp();
+            if (model->savedBasis.valid && lp.num_col_ == model->savedCols && lp.num_row_ >= model->savedRows) {
+                // Modifying temporary appended rows (e.g., flipping a strong-branching
+                // row from =0 to =1) leaves the previous probe's basis far from the
+                // parent optimum; restart from the dual-feasible parent basis with
+                // appended row slacks basic.
+                HighsBasis basis = model->savedBasis;
+                basis.row_status.resize(lp.num_row_, HighsBasisStatus::kBasic);
+                if (check(highs.setBasis(basis))) model->clearSavedBasis();
+            }
+        }
+        ROUTEOPT_CHECK(check(highs.run()));
         }
         switch (highs.getModelStatus()) {
             case HighsModelStatus::kOptimal: status = SOLVER_OPTIMAL; break;
             case HighsModelStatus::kInfeasible: status = SOLVER_MIP_INFEASIBLE; break;
             case HighsModelStatus::kUnbounded: status = SOLVER_UNBOUNDED; break;
-            case HighsModelStatus::kUnboundedOrInfeasible: status = SOLVER_INF_OR_UNBD; break;
+            case HighsModelStatus::kUnboundedOrInfeasible: {
+                const auto &lp = model->lp();
+                status = allFiniteBounds(lp.num_col_, lp.col_lower_.data(), lp.col_upper_.data(), kHighsInf)
+                         ? SOLVER_MIP_INFEASIBLE : SOLVER_INF_OR_UNBD;
+                break;
+            }
             case HighsModelStatus::kTimeLimit: status = SOLVER_TIME_LIMIT; break;
             case HighsModelStatus::kObjectiveBound: status = SOLVER_CUTOFF; break;
             case HighsModelStatus::kUnknown: status = SOLVER_NUMERIC; break;
@@ -397,7 +527,7 @@ namespace RouteOpt {
 
     int Solver::getVBasis(int i, int n, int *v) const { return readBasis(model->highs.getBasis(), true, i, n, v); }
     int Solver::getCBasis(int i, int n, int *v) const { return readBasis(model->highs.getBasis(), false, i, n, v); }
-    int Solver::setVBasis(int i, int n, int *v) { return writeBasis(model->highs, true, i, n, v); }
-    int Solver::setCBasis(int i, int n, int *v) { return writeBasis(model->highs, false, i, n, v); }
+    int Solver::setVBasis(int i, int n, int *v) { model->clearSavedBasis(); return writeBasis(model->highs, true, i, n, v); }
+    int Solver::setCBasis(int i, int n, int *v) { model->clearSavedBasis(); return writeBasis(model->highs, false, i, n, v); }
 
 }

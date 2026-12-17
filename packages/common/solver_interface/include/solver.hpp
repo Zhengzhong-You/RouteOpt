@@ -18,6 +18,7 @@
 
 #include "solver_macro.hpp"
 #include <cstddef>
+#include <string>
 #if SOLVER_TYPE == 0
 #include "gurobi_c.h"
 #elif SOLVER_TYPE == 1
@@ -28,7 +29,6 @@
 #include <Mindopt.h>
 #elif SOLVER_TYPE == 3
 #include <copt.h>
-#include <string>
 #endif
 
 namespace RouteOpt {

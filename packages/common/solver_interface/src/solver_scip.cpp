@@ -1,9 +1,17 @@
-// RouteOpt - GPL-3.0
+/*
+ * Copyright (c) 2025 Zhengzhong (Ricky) You.
+ * All rights reserved.
+ * Software: RouteOpt
+ * License: GPL-3.0
+ */
+
 #include "native.hpp"
 #include <lpi/lpi.h>
 #include <scip/scip.h>
 #include <scip/scipdefplugins.h>
+#include <iostream>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace RouteOpt {
@@ -25,6 +33,15 @@ namespace RouteOpt {
                 if (mapping[i] >= 0) values[n++] = values[i];
             values.resize(n);
         }
+
+        void warnNoBarrierOnce() {
+            static std::once_flag once;
+            std::call_once(once, []() {
+                std::cerr
+                    << "[RouteOpt][SCIP] Notice: the linked SCIP LPI backend (e.g., SoPlex) does not "
+                    << "provide a barrier solver; SOLVER_BARRIER requests are routed to warm-started dual simplex.\n";
+            });
+        }
     }
 
     struct SOLVERenv { std::string log; };
@@ -36,6 +53,19 @@ namespace RouteOpt {
         std::string name;
         double offset = 0;
         std::vector<char> kinds;
+        // Snapshot of the LPI basis taken before appending temporary rows (e.g.,
+        // strong-branching probes). Deleting or modifying a nonbasic appended row
+        // causes SoPlex to lose or degrade the basis; restoring the parent basis
+        // cuts strong-branching simplex iterations roughly in half.
+        std::vector<int> savedCStat, savedRStat;
+        int savedRows = -1, savedCols = -1;
+        bool restoreAppendedBasis = false;
+        void clearSavedBasis() {
+            savedCStat.clear();
+            savedRStat.clear();
+            savedRows = savedCols = -1;
+            restoreAppendedBasis = false;
+        }
         int integers = 0;
         std::vector<double> zeros, infinity;
         std::vector<std::string> colNames, rowNames;
@@ -167,11 +197,14 @@ namespace RouteOpt {
         const double *lo = lb ? lb : model->zeros.data();
         const double *hi = ub ? ub : model->infinity.data();
         // Ordinary CG batches need no per-column objects, names or integrality array.
-        if (!kind && !model->ip && !names && model->kinds.empty() && model->colNames.empty() && !lb && !ub)
+        if (!kind && !model->ip && !names && model->kinds.empty() && model->colNames.empty() && !lb && !ub) {
+            model->clearSavedBasis();
             return checked(SCIPlpiAddCols(model->lp, n, obj, lo, hi, nullptr, nz, beg, ind, val));
+        }
 
         int first;
         ROUTEOPT_CHECK(getNumCol(&first));
+        model->clearSavedBasis();
         std::vector<double> lower, upper;
         if (lb) { lower = bounds(n, lb, 0., inf); lo = lower.data(); }
         if (ub || kind) {
@@ -216,13 +249,38 @@ namespace RouteOpt {
             ROUTEOPT_CHECK(model->edit());
             ROUTEOPT_CHECK(model->appendRows(n, nz, beg, ind, val, lo.data(), hi.data(), names));
         }
-        return checked(SCIPlpiAddRows(model->lp, n, lo.data(), hi.data(), names, nz, beg, ind, val));
+        {
+            int curRows = 0, curCols = 0;
+            if (SCIPlpiGetNRows(model->lp, &curRows) == SCIP_OKAY &&
+                SCIPlpiGetNCols(model->lp, &curCols) == SCIP_OKAY &&
+                !(model->savedRows == curRows && model->savedCols == curCols && !model->savedCStat.empty())) {
+                if (!model->mip() && SCIPlpiWasSolved(model->lp)) {
+                    model->savedCStat.resize(curCols);
+                    model->savedRStat.resize(curRows);
+                    if (SCIPlpiGetBase(model->lp, model->savedCStat.data(), model->savedRStat.data()) == SCIP_OKAY) {
+                        model->savedRows = curRows;
+                        model->savedCols = curCols;
+                    } else {
+                        model->clearSavedBasis();
+                    }
+                } else {
+                    model->clearSavedBasis();
+                }
+            }
+        }
+        model->restoreAppendedBasis = false;
+        if (checked(SCIPlpiAddRows(model->lp, n, lo.data(), hi.data(), names, nz, beg, ind, val))) {
+            model->clearSavedBasis();
+            return -1;
+        }
+        return 0;
     }
 
     int Solver::setVTypeArray(int first, int n, char *types) {
         available = false;
         ROUTEOPT_CHECK(model->edit());
         if (!n) return 0;
+        model->clearSavedBasis();
         int nc;
         ROUTEOPT_CHECK(getNumCol(&nc));
         if (first < 0 || n < 0 || first > nc-n) return -1;
@@ -262,15 +320,32 @@ namespace RouteOpt {
             mask.at(ids[k]) = 1;
             if (model->ip) ROUTEOPT_CHECK(checked(SCIPdelCons(model->ip, model->rows[ids[k]])));
         }
+        bool onlyAppended = !model->savedCStat.empty();
+        for (int k = 0; onlyAppended && k < n; ++k) {
+            if (ids[k] < model->savedRows) onlyAppended = false;
+        }
         ROUTEOPT_CHECK(checked(SCIPlpiDelRowset(model->lp, mask.data())));
         compact(model->rows, mask);
         compact(model->rowNames, mask);
+        if (!onlyAppended) {
+            model->clearSavedBasis();
+        } else {
+            int nrNow = 0, ncNow = 0;
+            if (SCIPlpiGetNRows(model->lp, &nrNow) == SCIP_OKAY &&
+                SCIPlpiGetNCols(model->lp, &ncNow) == SCIP_OKAY &&
+                nrNow == model->savedRows && ncNow == model->savedCols) {
+                model->restoreAppendedBasis = false;
+                if (SCIPlpiSetBase(model->lp, model->savedCStat.data(), model->savedRStat.data()) != SCIP_OKAY)
+                    model->clearSavedBasis();
+            }
+        }
         return 0;
     }
 
     int Solver::delVars(int n, int *ids) {
         if (!n) return 0;
         available = false;
+        model->clearSavedBasis();
         ROUTEOPT_CHECK(model->edit());
         int nc;
         ROUTEOPT_CHECK(getNumCol(&nc));
@@ -283,7 +358,7 @@ namespace RouteOpt {
             if (!model->ip) continue;
             auto *v = model->vars[j];
             if (!ind.empty()) {
-                ROUTEOPT_CHECK(getVars(&nz, &beg, ind.data(), val.data(), j, 1));
+                ROUTEOPT_CHECK(checked(SCIPlpiGetCols(model->lp, j, j, nullptr, nullptr, &nz, &beg, ind.data(), val.data())));
                 for (int t = 0; t < nz; ++t)
                     ROUTEOPT_CHECK(checked(SCIPdelCoefLinear(model->ip, model->rows[ind[t]], v)));
             }
@@ -303,7 +378,11 @@ namespace RouteOpt {
         int matrix(SCIP_LPI *lp, bool cols, int *nz, int *beg, int *ind, double *v, int i, int n) {
             if (!n) { *nz = 0; return 0; }
             auto query = cols ? SCIPlpiGetCols : SCIPlpiGetRows;
-            if (beg && ind && v) return checked(query(lp, i, i+n-1, nullptr, nullptr, nz, beg, ind, v));
+            if (beg && ind && v) {
+                ROUTEOPT_CHECK(checked(query(lp, i, i+n-1, nullptr, nullptr, nz, beg, ind, v)));
+                sortSparseEntries(n, beg, *nz, ind, v);
+                return 0;
+            }
             int total;
             ROUTEOPT_CHECK(checked(SCIPlpiGetNNonz(lp, &total)));
             int size;
@@ -324,11 +403,17 @@ namespace RouteOpt {
     int Solver::changeCoeffs(int n, int *rows, int *cols, double *val) {
         available = false;
         ROUTEOPT_CHECK(model->edit());
+        bool touchedAppended = false;
         for (int k = 0; k < n; ++k) {
             int i = rows[k], j = cols[k];
+            if (!model->savedCStat.empty()) {
+                if (i < model->savedRows) model->clearSavedBasis();
+                else touchedAppended = true;
+            }
             ROUTEOPT_CHECK(checked(SCIPlpiChgCoef(model->lp, i, j, val[k])));
             if (model->ip) ROUTEOPT_CHECK(checked(SCIPchgCoefLinear(model->ip, model->rows[i], model->vars[j], val[k])));
         }
+        if (touchedAppended && !model->savedCStat.empty()) model->restoreAppendedBasis = true;
         return 0;
     }
 
@@ -338,12 +423,14 @@ namespace RouteOpt {
     int Solver::changeObj(int i, int n, double *v) {
         available = false;
         ROUTEOPT_CHECK(model->edit());
+        model->clearSavedBasis();
         if (model->ip) for (int k = 0; k < n; ++k) ROUTEOPT_CHECK(checked(SCIPchgVarObj(model->ip, model->vars[i+k], v[k])));
         return checked(SCIPlpiChgObj(model->lp, n, indices(i,n).data(), v));
     }
     int Solver::setModelSense(int v) {
         available = false;
         ROUTEOPT_CHECK(model->edit());
+        model->clearSavedBasis();
         if (model->ip) ROUTEOPT_CHECK(checked(SCIPsetObjsense(model->ip, v == 1 ? SCIP_OBJSENSE_MINIMIZE : SCIP_OBJSENSE_MAXIMIZE)));
         return checked(SCIPlpiChgObjsen(model->lp, lpSense(v)));
     }
@@ -358,7 +445,12 @@ namespace RouteOpt {
             ROUTEOPT_CHECK(checked(SCIPchgLhsLinear(ip, model->rows[i+k], std::max(-SCIPinfinity(ip), lo[k]))));
             ROUTEOPT_CHECK(checked(SCIPchgRhsLinear(ip, model->rows[i+k], std::min(SCIPinfinity(ip), hi[k]))));
         }
-        return checked(SCIPlpiChgSides(model->lp, n, indices(i,n).data(), lo.data(), hi.data()));
+        ROUTEOPT_CHECK(checked(SCIPlpiChgSides(model->lp, n, indices(i,n).data(), lo.data(), hi.data())));
+        if (!model->savedCStat.empty()) {
+            if (i < model->savedRows) model->clearSavedBasis();
+            else model->restoreAppendedBasis = true;
+        }
+        return 0;
     }
     int Solver::getRhs(int i, int n, double *v) const {
         std::vector<double> lo(n), hi(n);
@@ -385,6 +477,7 @@ namespace RouteOpt {
     int Solver::setColLower(int j, double v) {
         available = false;
         ROUTEOPT_CHECK(model->edit());
+        model->clearSavedBasis();
         double lo, hi;
         ROUTEOPT_CHECK(checked(SCIPlpiGetBounds(model->lp, j, j, &lo, &hi)));
         lo = std::max(v, -SCIPlpiInfinity(model->lp));
@@ -394,6 +487,7 @@ namespace RouteOpt {
     int Solver::setColUpper(int j, double v) {
         available = false;
         ROUTEOPT_CHECK(model->edit());
+        model->clearSavedBasis();
         double lo, hi;
         ROUTEOPT_CHECK(checked(SCIPlpiGetBounds(model->lp, j, j, &lo, &hi)));
         hi = std::min(v, SCIPlpiInfinity(model->lp));
@@ -409,19 +503,60 @@ namespace RouteOpt {
                 ROUTEOPT_CHECK(checked(SCIPlpiSetRealpar(lp, SCIP_LPPAR_LPTILIM, options.seconds)));
                 settingsChanged = false;
             }
+            if (model->restoreAppendedBasis) {
+                model->restoreAppendedBasis = false;
+                int nrNow = 0, ncNow = 0;
+                if (!model->savedCStat.empty() &&
+                    SCIPlpiGetNRows(lp, &nrNow) == SCIP_OKAY &&
+                    SCIPlpiGetNCols(lp, &ncNow) == SCIP_OKAY &&
+                    ncNow == model->savedCols && nrNow >= model->savedRows) {
+                    std::vector<int> rstat = model->savedRStat;
+                    rstat.resize(nrNow, SCIP_BASESTAT_BASIC);
+                    if (SCIPlpiSetBase(lp, model->savedCStat.data(), rstat.data()) != SCIP_OKAY)
+                        model->clearSavedBasis();
+                }
+            }
+            auto lpConclusive = [&]() {
+                return SCIPlpiIsOptimal(lp) || SCIPlpiIsTimelimExc(lp) ||
+                       SCIPlpiIsPrimalInfeasible(lp) || SCIPlpiIsPrimalUnbounded(lp) ||
+                       SCIPlpiIsDualInfeasible(lp);
+            };
+            SCIP_RETCODE rc;
             if (method == SOLVER_BARRIER && SCIPlpiHasBarrierSolve())
-                ROUTEOPT_CHECK(checked(SCIPlpiSolveBarrier(lp, options.crossover != SOLVER_CROSSOVER_DOWN)));
+                rc = SCIPlpiSolveBarrier(lp, options.crossover != SOLVER_CROSSOVER_DOWN);
             else if (method == SOLVER_PRIMAL_SIMPLEX)
-                ROUTEOPT_CHECK(checked(SCIPlpiSolvePrimal(lp)));
-            else
-                ROUTEOPT_CHECK(checked(SCIPlpiSolveDual(lp)));
+                rc = SCIPlpiSolvePrimal(lp);
+            else {
+                if (method == SOLVER_BARRIER) warnNoBarrierOnce();
+                rc = SCIPlpiSolveDual(lp);
+            }
+            // SoPlex can return SCIP_LPERROR (-6) or stall numerically on a stale basis after
+            // heavy column deletions and cut additions (e.g., CVRP master LPs with 1e8 artificial
+            // columns). Clear the LPI state once and retry with dual, then primal simplex.
+            if (rc == SCIP_LPERROR || (rc == SCIP_OKAY && !lpConclusive())) {
+                model->clearSavedBasis();
+                ROUTEOPT_CHECK(checked(SCIPlpiClearState(lp)));
+                rc = SCIPlpiSolveDual(lp);
+            }
+            if (rc == SCIP_LPERROR || (rc == SCIP_OKAY && !lpConclusive())) {
+                ROUTEOPT_CHECK(checked(SCIPlpiClearState(lp)));
+                rc = SCIPlpiSolvePrimal(lp);
+            }
+            ROUTEOPT_CHECK(checked(rc));
 
-            if (SCIPlpiIsOptimal(lp)) { status = SOLVER_OPTIMAL; available = true; }
+            available = SCIPlpiIsOptimal(lp);
+            if (available) status = SOLVER_OPTIMAL;
             else if (SCIPlpiIsTimelimExc(lp)) status = SOLVER_TIME_LIMIT;
             else if (SCIPlpiIsPrimalInfeasible(lp)) status = SOLVER_MIP_INFEASIBLE;
             else if (SCIPlpiIsPrimalUnbounded(lp)) status = SOLVER_UNBOUNDED;
-            else if (SCIPlpiIsDualInfeasible(lp)) status = SOLVER_INF_OR_UNBD;
-            else status = SOLVER_NUMERIC;
+            else if (SCIPlpiIsDualInfeasible(lp)) {
+                int nc = 0;
+                ROUTEOPT_CHECK(checked(SCIPlpiGetNCols(lp, &nc)));
+                std::vector<double> lo(nc), hi(nc);
+                if (nc) ROUTEOPT_CHECK(checked(SCIPlpiGetBounds(lp, 0, nc - 1, lo.data(), hi.data())));
+                status = allFiniteBounds(nc, lo.data(), hi.data(), SCIPlpiInfinity(lp))
+                         ? SOLVER_MIP_INFEASIBLE : SOLVER_INF_OR_UNBD;
+            } else status = SOLVER_NUMERIC;
             return 0;
         }
 
@@ -446,7 +581,19 @@ namespace RouteOpt {
             case SCIP_STATUS_GAPLIMIT: status = SOLVER_OPTIMAL; break;
             case SCIP_STATUS_INFEASIBLE: status = SOLVER_MIP_INFEASIBLE; break;
             case SCIP_STATUS_UNBOUNDED: status = SOLVER_UNBOUNDED; break;
-            case SCIP_STATUS_INFORUNBD: status = SOLVER_INF_OR_UNBD; break;
+            case SCIP_STATUS_INFORUNBD: {
+                bool bounded = true;
+                const double inf = SCIPinfinity(ip);
+                for (SCIP_VAR *v : model->vars) {
+                    if (SCIPvarGetType(v) == SCIP_VARTYPE_BINARY) continue;
+                    if (SCIPvarGetLbOriginal(v) <= -inf || SCIPvarGetUbOriginal(v) >= inf) {
+                        bounded = false;
+                        break;
+                    }
+                }
+                status = bounded ? SOLVER_MIP_INFEASIBLE : SOLVER_INF_OR_UNBD;
+                break;
+            }
             case SCIP_STATUS_TIMELIMIT: status = SOLVER_TIME_LIMIT; break;
             default: status = SOLVER_INTERRUPTED;
         }
@@ -518,6 +665,7 @@ namespace RouteOpt {
         return readBasis(b, false, i, n, v);
     }
     int Solver::setVBasis(int i, int n, int *v) {
+        model->clearSavedBasis();
         int nc, nr;
         ROUTEOPT_CHECK(getNumCol(&nc));
         ROUTEOPT_CHECK(getNumRow(&nr));
@@ -527,6 +675,7 @@ namespace RouteOpt {
         return checked(SCIPlpiSetBase(model->lp, cols.data(), rows.data()));
     }
     int Solver::setCBasis(int i, int n, int *v) {
+        model->clearSavedBasis();
         int nc, nr;
         ROUTEOPT_CHECK(getNumCol(&nc));
         ROUTEOPT_CHECK(getNumRow(&nr));

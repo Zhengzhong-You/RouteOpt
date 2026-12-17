@@ -1,9 +1,17 @@
-// RouteOpt - GPL-3.0
+/*
+ * Copyright (c) 2025 Zhengzhong (Ricky) You.
+ * All rights reserved.
+ * Software: RouteOpt
+ * License: GPL-3.0
+ */
+
 #include "solver.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
+#include <vector>
 
 using namespace RouteOpt;
 
@@ -333,6 +341,143 @@ static void statuses(Solver &environment) {
     SAFE_SOLVER(s.getStatus(&status))
     REQUIRE(status == SOLVER_UNBOUNDED || status == SOLVER_INF_OR_UNBD);
     SAFE_SOLVER(s.freeModel())
+
+    // A bounded binary MIP cannot be unbounded, so infeasible models must not report INF_OR_UNBD.
+    double binCost[]{1, 1};
+    char binType[]{SOLVER_BINARY, SOLVER_BINARY};
+    SAFE_SOLVER(s.newModel("bounded_inf", 2, binCost, nullptr, nullptr, binType, nullptr))
+    int cols[]{0, 1};
+    double ones[]{1, 1};
+    SAFE_SOLVER(s.addConstraint(2, cols, ones, SOLVER_GREATER_EQUAL, 3, nullptr))
+    SAFE_SOLVER(s.mipOptimize())
+    SAFE_SOLVER(s.getStatus(&status))
+    REQUIRE(status == SOLVER_MIP_INFEASIBLE);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void sortedMatrixAfterDeletes(Solver &environment) {
+    Solver s{};
+    s.getEnv(&environment);
+    SAFE_SOLVER(s.newModel("sorted_matrix", 0, nullptr, nullptr, nullptr, nullptr, nullptr))
+    // Build a 60-column, 4-row model so both small (<=32) and large (>32) rows are tested after deletions.
+    constexpr int nCols = 60, nRows = 4;
+    char senses[nRows]{SOLVER_EQUAL, SOLVER_LESS_EQUAL, SOLVER_GREATER_EQUAL, SOLVER_EQUAL};
+    double rhs[nRows]{10, 20, 5, 10};
+    SAFE_SOLVER(s.addConstraints(nRows, 0, nullptr, nullptr, nullptr, senses, rhs, nullptr))
+    std::vector<int> beg(nCols), ind;
+    std::vector<double> val, obj(nCols, 1.0);
+    for (int j = 0; j < nCols; ++j) {
+        beg[j] = static_cast<int>(ind.size());
+        // Row 0 contains all 60 columns; row 1 contains the first 10 columns (SoPlex probe).
+        ind.push_back(0); val.push_back(1.0 + j);
+        if (j < 10) { ind.push_back(1); val.push_back(100.0 + j); }
+        if (j % 2 == 0) { ind.push_back(2); val.push_back(200.0 + j); }
+        ind.push_back(3); val.push_back(300.0 + j);
+    }
+    SAFE_SOLVER(s.addVars(nCols, static_cast<int>(ind.size()), beg.data(), ind.data(), val.data(),
+                          obj.data(), nullptr, nullptr, nullptr, nullptr))
+    SAFE_SOLVER(s.updateModel())
+
+    // Delete {1, 4, 6} plus scattered columns to trigger swap-delete reordering in backends like SoPlex.
+    std::vector<int> delCols{1, 4, 6, 11, 17, 23, 29, 37, 41, 47};
+    std::vector<int> origCol;
+    for (int j = 0; j < nCols; ++j)
+        if (std::find(delCols.begin(), delCols.end(), j) == delCols.end()) origCol.push_back(j);
+    SAFE_SOLVER(s.delVars(static_cast<int>(delCols.size()), delCols.data()))
+    // Also delete row 2 and modify a coefficient out of order to test getVars sorting.
+    int delRow = 2;
+    SAFE_SOLVER(s.delConstraints(1, &delRow))
+    SAFE_SOLVER(s.updateModel())
+    int modRow = 1, modCol = 40;
+    double modVal = 777.0;
+    SAFE_SOLVER(s.changeCoeffs(1, &modRow, &modCol, &modVal))
+    SAFE_SOLVER(s.updateModel())
+
+    const int remCols = static_cast<int>(origCol.size());
+    std::vector<size_t> cbeg(3);
+    std::vector<int> cind(remCols * 3);
+    std::vector<double> cval(remCols * 3);
+    size_t nz = 0;
+    SAFE_SOLVER(s.XgetConstraints(&nz, cbeg.data(), cind.data(), cval.data(), 0, 3))
+    // Row 0: all remCols columns in strictly ascending order with matching values.
+    REQUIRE(cbeg[0] == 0 && cbeg[1] == static_cast<size_t>(remCols));
+    for (int k = 0; k < remCols; ++k) {
+        REQUIRE(cind[k] == k);
+        near(cval[k], 1.0 + origCol[k]);
+    }
+    // Row 1: surviving columns from 0..9 ({0,2,3,5,7,8,9} -> new indices {0..6}) plus modCol=40.
+    const size_t r1Start = cbeg[1], r1End = cbeg[2];
+    REQUIRE(r1End - r1Start == 8);
+    for (size_t k = r1Start + 1; k < r1End; ++k) REQUIRE(cind[k - 1] < cind[k]);
+    for (int k = 0; k < 7; ++k) {
+        REQUIRE(cind[r1Start + k] == k);
+        near(cval[r1Start + k], 100.0 + origCol[k]);
+    }
+    REQUIRE(cind[r1Start + 7] == modCol);
+    near(cval[r1Start + 7], modVal);
+
+    // Check getVars on modCol (has rows 0, 1, 2 after row deletion + changeCoeffs).
+    int vnz = 0, vbeg = 0, vind[3];
+    double vval[3];
+    SAFE_SOLVER(s.getVars(&vnz, &vbeg, vind, vval, modCol, 1))
+    REQUIRE(vnz == 3 && vind[0] == 0 && vind[1] == 1 && vind[2] == 2);
+    near(vval[0], 1.0 + origCol[modCol]);
+    near(vval[1], modVal);
+    near(vval[2], 300.0 + origCol[modCol]);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void strongBranching(Solver &environment) {
+    Solver s{};
+    s.getEnv(&environment);
+    SAFE_SOLVER(s.newModel("strong_branch", 0, nullptr, nullptr, nullptr, nullptr, nullptr))
+    char senses[]{SOLVER_EQUAL, SOLVER_EQUAL, SOLVER_EQUAL, SOLVER_LESS_EQUAL};
+    double rhs[]{1, 1, 1, 1};
+    SAFE_SOLVER(s.addConstraints(4, 0, nullptr, nullptr, nullptr, senses, rhs, nullptr))
+    // Artificial column 0, three singletons (1..3), three pairs (4..6), and one 3-customer route (7).
+    int beg[]{0, 3, 5, 7, 8, 10, 12, 14};
+    int ind[]{0, 1, 2,  0, 3,  1, 3,  2,  0, 1,  1, 2,  0, 2,  0, 1, 2};
+    double val[]{1, 1, 1,  1, 1,  1, 1,  1,  1, 1,  1, 1,  1, 1,  1, 1, 1};
+    double obj[]{1e8, 25, 25, 25, 10, 12, 14, 40};
+    SAFE_SOLVER(s.addVars(8, 17, beg, ind, val, obj, nullptr, nullptr, nullptr, nullptr))
+    SAFE_SOLVER(s.updateModel())
+
+    // Cold uncrossed barrier followed by simplex must not leave a corrupted basis state.
+    SAFE_SOLVER(s.setEnvCrossOver(SOLVER_CROSSOVER_DOWN))
+    SAFE_SOLVER(s.reoptimize(SOLVER_BARRIER))
+    optimal(s, 18);
+    SAFE_SOLVER(s.setEnvCrossOver(SOLVER_CROSSOVER_DEFAULT))
+    SAFE_SOLVER(s.reoptimize())
+    optimal(s, 18);
+
+    // Warm-basis strong-branching LP test (processLPTesting down/up branch flow).
+    SAFE_SOLVER(s.setEnvCrossOver(SOLVER_CROSSOVER_DOWN))
+    int branchRow = 4;
+    int branchCols[]{4, 7};
+    double branchOnes[]{1, 1}, pi[5], rc[8];
+    SAFE_SOLVER(s.addConstraint(2, branchCols, branchOnes, SOLVER_EQUAL, 0, nullptr))
+    SAFE_SOLVER(s.updateModel())
+    SAFE_SOLVER(s.reoptimize(SOLVER_BARRIER))
+    optimal(s, 37);
+    SAFE_SOLVER(s.getDual(0, 5, pi))
+    SAFE_SOLVER(s.getRC(0, 8, rc))
+
+    double one = 1;
+    int artiCol = 0;
+    SAFE_SOLVER(s.setRhs(branchRow, 1, &one))
+    SAFE_SOLVER(s.changeCoeffs(1, &branchRow, &artiCol, &one))
+    SAFE_SOLVER(s.updateModel())
+    SAFE_SOLVER(s.reoptimize(SOLVER_BARRIER))
+    optimal(s, 35);
+    SAFE_SOLVER(s.getDual(0, 5, pi))
+    SAFE_SOLVER(s.getRC(0, 8, rc))
+
+    SAFE_SOLVER(s.delConstraints(1, &branchRow))
+    SAFE_SOLVER(s.updateModel())
+    SAFE_SOLVER(s.setEnvCrossOver(SOLVER_CROSSOVER_DEFAULT))
+    SAFE_SOLVER(s.reoptimize())
+    optimal(s, 18);
+    SAFE_SOLVER(s.freeModel())
 }
 
 int main() {
@@ -351,6 +496,8 @@ int main() {
     integerEdits(env);
     integerColumns(env);
     statuses(env);
+    sortedMatrixAfterDeletes(env);
+    strongBranching(env);
     env.freeEnv();
     std::cout << "PASS: LP, basis, edits, duals, MIP, cutoff, MPS and statuses\n";
 }

@@ -5,7 +5,9 @@
  * License: GPL-3.0
  */
 
+#include "sparse_sort.hpp"
 #include "solver.hpp"
+#include <vector>
 
 namespace RouteOpt {
 #if SOLVER_TYPE == 0
@@ -36,6 +38,24 @@ namespace RouteOpt {
 
     int Solver::getStatus(int *const valueP) const {
         auto error = GRBgetintattr(model, "Status", valueP);
+        if (!error && *valueP == SOLVER_INF_OR_UNBD) {
+            int nc = 0;
+            if (!GRBgetintattr(model, "NumVars", &nc)) {
+                bool bounded = true;
+                if (nc > 0) {
+                    std::vector<double> lo(nc), hi(nc);
+                    std::vector<char> types(nc);
+                    if (!GRBgetdblattrarray(model, GRB_DBL_ATTR_LB, 0, nc, lo.data()) &&
+                        !GRBgetdblattrarray(model, GRB_DBL_ATTR_UB, 0, nc, hi.data()) &&
+                        !GRBgetcharattrarray(model, "VType", 0, nc, types.data())) {
+                        bounded = allFiniteBounds(nc, lo.data(), hi.data(), 1e20, types.data());
+                    } else {
+                        bounded = false;
+                    }
+                }
+                if (bounded) *valueP = SOLVER_MIP_INFEASIBLE;
+            }
+        }
         return error;
     }
 
@@ -54,10 +74,9 @@ namespace RouteOpt {
             if (error) return error;
         }
         error = GRBoptimize(model);
-        if (error) return error;
         if (now_method != method) {
-            error = setEnvMethod(now_method);
-            if (error) return error;
+            int restore_err = setEnvMethod(now_method);
+            if (!error) error = restore_err;
         }
         return error;
     }
@@ -289,6 +308,7 @@ namespace RouteOpt {
                            int start,
                            int len) const {
         auto error = GRBgetconstrs(model, numnzP, cbeg, cind, cval, start, len);
+        if (!error) sortSparseEntries(len, cbeg, *numnzP, cind, cval);
         return error;
     }
 
@@ -299,18 +319,22 @@ namespace RouteOpt {
                     double *const vval,
                     int start,
                     int len) const {
-        return GRBgetvars(model, numnzP, vbeg, vind, vval, start, len);
+        auto error = GRBgetvars(model, numnzP, vbeg, vind, vval, start, len);
+        if (!error) sortSparseEntries(len, vbeg, *numnzP, vind, vval);
+        return error;
     }
 
     int Solver::XgetConstraints(size_t *const numnzP, size_t *const cbeg,
                                 int *const cind, double *const cval, int start, int len) const {
         auto error = GRBXgetconstrs(model, numnzP, cbeg, cind, cval, start, len);
+        if (!error) sortSparseEntries(len, cbeg, *numnzP, cind, cval);
         return error;
     }
 
     int Solver::XgetVars(size_t *const numnzP, size_t *const vbeg, int *const vind, double *const vval,
                          int start, int len) const {
         auto error = GRBXgetvars(model, numnzP, vbeg, vind, vval, start, len);
+        if (!error) sortSparseEntries(len, vbeg, *numnzP, vind, vval);
         return error;
     }
 

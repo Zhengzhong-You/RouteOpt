@@ -14,6 +14,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  open-solvers:
+    name: Open-source solver interfaces
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install highs scip cbc pkgconf
+      - name: Check LP and IP behavior without a commercial SDK
+        run: |
+          python3 build.py --solver HIGHS --check
+          python3 build.py --solver SCIP --check
+          python3 build.py --solver CBC --check
+
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

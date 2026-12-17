@@ -1,6 +1,18 @@
-// RouteOpt - GPL-3.0
+/*
+ * Copyright (c) 2025 Zhengzhong (Ricky) You.
+ * All rights reserved.
+ * Software: RouteOpt
+ * License: GPL-3.0
+ */
+
 #pragma once
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include "solver.hpp"
+#include "sparse_sort.hpp"
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
