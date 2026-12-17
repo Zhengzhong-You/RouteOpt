@@ -192,6 +192,7 @@ namespace RouteOpt {
         }
 
         int matrix(copt_prob *p, bool cols, int *nz, int *beg, int *ind, double *v, int i, int n) {
+            if (n <= 0) { *nz = 0; return 0; }
             auto query = cols ? COPT_GetCols : COPT_GetRows;
             auto ids = indices(i,n);
             ROUTEOPT_CHECK(query(p, n, ids.data(), nullptr, nullptr, nullptr, nullptr, 0, nz));

@@ -217,17 +217,17 @@ namespace RouteOpt {
 
     int Solver::delConstraints(int n, int *indices) {
         available = false;
-        if (!n) return 0;
+        if (n <= 0) return 0;
+        const int nr = model->lp().num_row_;
+        std::vector<HighsInt> mask(nr, 0);
         bool onlyAppended = model->savedBasis.valid;
-        if (onlyAppended) {
-            for (int k = 0; k < n; ++k) {
-                if (indices[k] < model->savedRows) {
-                    onlyAppended = false;
-                    break;
-                }
-            }
+        for (int k = 0; k < n; ++k) {
+            if (!valid(indices[k], 1, nr)) return -1;
+            mask[indices[k]] = 1;
+            if (onlyAppended && indices[k] < model->savedRows) onlyAppended = false;
         }
-        ROUTEOPT_CHECK(check(model->highs.deleteRows(n, indices)));
+        // Use mask form so callers are not restricted to strictly increasing unique indices.
+        ROUTEOPT_CHECK(check(model->highs.deleteRows(mask.data())));
         if (!onlyAppended) {
             model->clearSavedBasis();
         } else if (model->lp().num_row_ == model->savedRows && model->lp().num_col_ == model->savedCols) {
@@ -240,25 +240,27 @@ namespace RouteOpt {
 
     int Solver::delVars(int n, int *indices) {
         available = false;
-        if (!n) return 0;
+        if (n <= 0) return 0;
         model->clearSavedBasis();
-        auto &binary = model->binary;
-        if (binary.empty()) return check(model->highs.deleteCols(n, indices));
-        std::vector<int> mask(binary.size());
+        const int nc = model->lp().num_col_;
+        std::vector<HighsInt> mask(nc, 0);
         for (int k = 0; k < n; ++k) {
-            if (!valid(indices[k], 1, mask.size())) return -1;
+            if (!valid(indices[k], 1, nc)) return -1;
             mask[indices[k]] = 1;
         }
         ROUTEOPT_CHECK(check(model->highs.deleteCols(mask.data())));
-        for (size_t j = 0; j < mask.size(); ++j)
-            if (mask[j] >= 0) binary[mask[j]] = binary[j];
-        binary.resize(model->lp().num_col_);
+        auto &binary = model->binary;
+        if (!binary.empty()) {
+            for (int j = 0; j < nc; ++j)
+                if (mask[j] >= 0) binary[mask[j]] = binary[j];
+            binary.resize(model->lp().num_col_);
+        }
         return 0;
     }
 
     int Solver::getConstraints(int *nz, int *beg, int *ind, double *val, int start, int len) const {
         int n;
-        if (!len) { *nz = 0; return 0; }
+        if (len <= 0) { *nz = 0; return 0; }
         ROUTEOPT_CHECK(check(model->highs.getRows(start, start+len-1, n, nullptr, nullptr, *nz, beg, ind, val)));
         sortSparseEntries(len, beg, *nz, ind, val);
         return 0;
@@ -266,7 +268,7 @@ namespace RouteOpt {
 
     int Solver::getVars(int *nz, int *beg, int *ind, double *val, int start, int len) const {
         int n;
-        if (!len) { *nz = 0; return 0; }
+        if (len <= 0) { *nz = 0; return 0; }
         ROUTEOPT_CHECK(check(model->highs.getCols(start, start+len-1, n, nullptr, nullptr, nullptr, *nz, beg, ind, val)));
         sortSparseEntries(len, beg, *nz, ind, val);
         return 0;
@@ -278,13 +280,40 @@ namespace RouteOpt {
 
     int Solver::changeCoeffs(int n, int *rows, int *cols, double *val) {
         available = false;
+        if (n <= 0) return 0;
         bool touchedAppended = false;
         for (int i = 0; i < n; ++i) {
             if (model->savedBasis.valid) {
                 if (rows[i] < model->savedRows) model->clearSavedBasis();
                 else touchedAppended = true;
             }
-            ROUTEOPT_CHECK(check(model->highs.changeCoeff(rows[i], cols[i], val[i])));
+        }
+        if (n > 64) {
+            // Bulk CSC rebuild avoids O(n * nnz) element shifts in HiGHS::changeCoeff
+            // during enumeration RCC/R1C matrix recovery.
+            HighsLp lp = model->highs.getLp();
+            lp.a_matrix_.ensureColwise();
+            HighsBasis oldBasis;
+            if (!lp.isMip()) oldBasis = model->highs.getBasis();
+            std::vector<HighsInt> newStarts;
+            std::vector<int> newInds;
+            std::vector<double> newVals;
+            if (!rebuildCscWithUpdates(
+                    lp.num_row_, lp.num_col_,
+                    lp.a_matrix_.start_.data(), nullptr,
+                    lp.a_matrix_.index_.data(), lp.a_matrix_.value_.data(),
+                    n, rows, cols, val,
+                    newStarts, newInds, newVals))
+                return -1;
+            lp.a_matrix_.format_ = MatrixFormat::kColwise;
+            lp.a_matrix_.start_ = std::move(newStarts);
+            lp.a_matrix_.index_ = std::move(newInds);
+            lp.a_matrix_.value_ = std::move(newVals);
+            ROUTEOPT_CHECK(check(model->highs.passModel(std::move(lp))));
+            if (oldBasis.valid) (void)model->highs.setBasis(oldBasis);
+        } else {
+            for (int i = 0; i < n; ++i)
+                ROUTEOPT_CHECK(check(model->highs.changeCoeff(rows[i], cols[i], val[i])));
         }
         if (touchedAppended && model->savedBasis.valid) model->restoreAppendedBasis = true;
         return 0;
@@ -425,20 +454,7 @@ namespace RouteOpt {
         // ill-conditioned LP, retry once from a clean solver state.
         if (!mip && highs.getModelStatus() == HighsModelStatus::kUnknown) {
             ROUTEOPT_CHECK(check(highs.clearSolver()));
-            if (!mip && model->restoreAppendedBasis) {
-            model->restoreAppendedBasis = false;
-            const auto &lp = model->lp();
-            if (model->savedBasis.valid && lp.num_col_ == model->savedCols && lp.num_row_ >= model->savedRows) {
-                // Modifying temporary appended rows (e.g., flipping a strong-branching
-                // row from =0 to =1) leaves the previous probe's basis far from the
-                // parent optimum; restart from the dual-feasible parent basis with
-                // appended row slacks basic.
-                HighsBasis basis = model->savedBasis;
-                basis.row_status.resize(lp.num_row_, HighsBasisStatus::kBasic);
-                if (check(highs.setBasis(basis))) model->clearSavedBasis();
-            }
-        }
-        ROUTEOPT_CHECK(check(highs.run()));
+            ROUTEOPT_CHECK(check(highs.run()));
         }
         switch (highs.getModelStatus()) {
             case HighsModelStatus::kOptimal: status = SOLVER_OPTIMAL; break;
@@ -451,7 +467,6 @@ namespace RouteOpt {
                 break;
             }
             case HighsModelStatus::kTimeLimit: status = SOLVER_TIME_LIMIT; break;
-            case HighsModelStatus::kObjectiveBound: status = SOLVER_CUTOFF; break;
             case HighsModelStatus::kUnknown: status = SOLVER_NUMERIC; break;
             default: status = SOLVER_INTERRUPTED;
         }

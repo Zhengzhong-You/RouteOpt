@@ -196,8 +196,7 @@ namespace RouteOpt {
     namespace {
         int poolIndex(CPXENVptr env, CPXLPptr p, int sol) {
             const int count = CPXgetsolnpoolnumsolns(env, p);
-            if (sol < 0 || sol >= count) return -2;
-            if (sol == 0) return CPX_INCUMBENT_ID;
+            if (sol <= 0 || sol >= count) return -2;
             const int nc = CPXgetnumcols(env, p);
             double incObj = 0;
             if (CPXgetobjval(env, p, &incObj)) return -2;
@@ -322,6 +321,7 @@ namespace RouteOpt {
     namespace {
         template<class T, class I, class Query>
         int matrix(CPXENVptr e, CPXLPptr p, T *nz, T *beg, int *ind, double *val, int i, int n, Query query) {
+            if (n <= 0) { *nz = 0; return 0; }
             I count = 0, surplus = 0;
             // In RouteOpt nz is an output. Query the required space even when callers pass an uninitialized count.
             int error = query(e, p, &count, nullptr, nullptr, nullptr, 0, &surplus, i, i+n-1);

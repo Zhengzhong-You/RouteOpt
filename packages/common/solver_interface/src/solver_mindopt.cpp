@@ -151,11 +151,13 @@ namespace RouteOpt {
     int Solver::delConstraints(int n, int *ids) { return n ? MDOdelconstrs(model, n, ids) : 0; }
     int Solver::delVars(int n, int *ids) { return n ? MDOdelvars(model, n, ids) : 0; }
     int Solver::getConstraints(int *nz, int *beg, int *ind, double *val, int i, int n) const {
+        if (n <= 0) { *nz = 0; return 0; }
         ROUTEOPT_CHECK(MDOgetconstrs(model, nz, beg, ind, val, i, n));
         sortSparseEntries(n, beg, *nz, ind, val);
         return 0;
     }
     int Solver::getVars(int *nz, int *beg, int *ind, double *val, int i, int n) const {
+        if (n <= 0) { *nz = 0; return 0; }
         ROUTEOPT_CHECK(MDOgetvars(model, nz, beg, ind, val, i, n));
         sortSparseEntries(n, beg, *nz, ind, val);
         return 0;

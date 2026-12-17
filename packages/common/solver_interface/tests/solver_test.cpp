@@ -480,6 +480,150 @@ static void strongBranching(Solver &environment) {
     SAFE_SOLVER(s.freeModel())
 }
 
+static void bulkCoeffsAndHardening(Solver &environment) {
+    // 1. Unsorted delConstraints / delVars and zero-length matrix extraction.
+    {
+        Solver s{};
+        s.getEnv(&environment);
+        double cost[]{10, 20, 30, 40, 50}, ub[]{10, 10, 10, 10, 10};
+        SAFE_SOLVER(s.newModel("unsorted_del", 5, cost, nullptr, ub, nullptr, nullptr))
+        int cbeg[]{0, 2, 3, 4}, cind[]{0, 1, 2, 3, 4};
+        double cval[]{1, 1, 1, 1, 1}, rhs[]{2, 5, 1, 5};
+        char senses[]{SOLVER_GREATER_EQUAL, SOLVER_GREATER_EQUAL, SOLVER_GREATER_EQUAL, SOLVER_GREATER_EQUAL};
+        SAFE_SOLVER(s.addConstraints(4, 5, cbeg, cind, cval, senses, rhs, nullptr))
+        SAFE_SOLVER(s.updateModel())
+        SAFE_SOLVER(s.reoptimize())
+
+        int nz0 = 99;
+        size_t xnz0 = 99;
+        SAFE_SOLVER(s.getConstraints(&nz0, nullptr, nullptr, nullptr, 0, 0))
+        REQUIRE(nz0 == 0);
+        SAFE_SOLVER(s.getVars(&nz0, nullptr, nullptr, nullptr, 0, 0))
+        REQUIRE(nz0 == 0);
+        SAFE_SOLVER(s.XgetConstraints(&xnz0, nullptr, nullptr, nullptr, 0, 0))
+        REQUIRE(xnz0 == 0);
+        SAFE_SOLVER(s.XgetVars(&xnz0, nullptr, nullptr, nullptr, 0, 0))
+        REQUIRE(xnz0 == 0);
+
+        int delRows[]{3, 1}, delCols[]{4, 2};
+        SAFE_SOLVER(s.delConstraints(2, delRows))
+        SAFE_SOLVER(s.delVars(2, delCols))
+        SAFE_SOLVER(s.updateModel())
+        int nr = 0, nc = 0;
+        SAFE_SOLVER(s.getNumRow(&nr))
+        SAFE_SOLVER(s.getNumCol(&nc))
+        REQUIRE(nr == 2 && nc == 3);
+        SAFE_SOLVER(s.reoptimize())
+        optimal(s, 60);
+        SAFE_SOLVER(s.freeModel())
+    }
+
+    // 2. Bulk changeCoeffs (>64 entries: inserts, overwrites, and zeroing out existing nonzeros)
+    //    plus single-entry modifyCoefficient followed by LP export (checks OsiClp row cache).
+    {
+        Solver s{};
+        s.getEnv(&environment);
+        constexpr int ncols = 25;
+        std::vector<double> cost(ncols), ub(ncols, 1.0);
+        for (int j = 0; j < ncols; ++j) cost[j] = static_cast<double>(j + 1);
+        SAFE_SOLVER(s.newModel("bulk_cc", ncols, cost.data(), nullptr, ub.data(), nullptr, nullptr))
+        // Initially leave row 0 missing columns 2..ncols-1 so bulk changeCoeffs tests true insertions too.
+        int cbeg[3]{0, 2, 2 + ncols};
+        std::vector<int> cind;
+        std::vector<double> cval;
+        cind.push_back(0); cval.push_back(1.0);
+        cind.push_back(1); cval.push_back(1.0);
+        for (int r = 1; r < 3; ++r) {
+            for (int j = 0; j < ncols; ++j) {
+                cind.push_back(j);
+                cval.push_back(1.0);
+            }
+        }
+        char senses[3]{SOLVER_GREATER_EQUAL, SOLVER_GREATER_EQUAL, SOLVER_GREATER_EQUAL};
+        double rhs[3]{2.0, 2.0, 2.0};
+        SAFE_SOLVER(s.addConstraints(3, static_cast<int>(cind.size()), cbeg, cind.data(), cval.data(), senses, rhs, nullptr))
+        SAFE_SOLVER(s.updateModel())
+        SAFE_SOLVER(s.reoptimize())
+        optimal(s, 3.0);
+
+        std::vector<int> rows, cols;
+        std::vector<double> vals;
+        auto push = [&](int r, int c, double v) { rows.push_back(r); cols.push_back(c); vals.push_back(v); };
+        push(0, 0, 0.0); push(1, 0, 0.0); push(2, 0, 0.0);
+        push(0, 1, 0.0); push(1, 1, 2.0); push(2, 1, 2.0);
+        push(0, 2, 2.0); // True insertion into row 0.
+        for (int j = 3; j < ncols; ++j) {
+            push(0, j, 1.0); // True insertions into row 0.
+            push(1, j, 1.0); // Overwrites in row 1.
+            push(2, j, 1.0); // Overwrites in row 2.
+        }
+        REQUIRE(rows.size() > 64);
+        SAFE_SOLVER(s.changeCoeffs(static_cast<int>(rows.size()), rows.data(), cols.data(), vals.data()))
+        SAFE_SOLVER(s.updateModel())
+        double c00 = 1.0, c02 = 0.0, c11 = 0.0;
+        SAFE_SOLVER(s.getCoeff(0, 0, c00))
+        SAFE_SOLVER(s.getCoeff(0, 2, c02))
+        SAFE_SOLVER(s.getCoeff(1, 1, c11))
+        near(c00, 0.0);
+        near(c02, 2.0);
+        near(c11, 2.0);
+        SAFE_SOLVER(s.reoptimize())
+        optimal(s, 4.0);
+
+        int rMod = 0, cMod = 2;
+        double vMod = 1.0;
+        SAFE_SOLVER(s.changeCoeffs(1, &rMod, &cMod, &vMod))
+        SAFE_SOLVER(s.updateModel())
+        SAFE_SOLVER(s.reoptimize())
+        optimal(s, 7.0);
+
+        const char *lpFile = "routeopt-bulk-test.lp";
+        std::remove(lpFile);
+        SAFE_SOLVER(s.write(lpFile))
+        Solver reloaded{};
+        reloaded.getEnv(&environment);
+        SAFE_SOLVER(reloaded.readModel(lpFile))
+        std::remove(lpFile);
+        SAFE_SOLVER(reloaded.reoptimize())
+        optimal(reloaded, 7.0);
+        SAFE_SOLVER(reloaded.freeModel())
+        SAFE_SOLVER(s.freeModel())
+    }
+
+    // 3. MIP row deletion + named LP export + re-solve after changing gap/time limit.
+    {
+        Solver s{};
+        s.getEnv(&environment);
+        double cost[]{2, 3}, ub[]{1, 1};
+        char types[]{SOLVER_BINARY, SOLVER_BINARY};
+        SAFE_SOLVER(s.newModel("mip_hardening", 2, cost, nullptr, ub, types, nullptr))
+        int cbeg[]{0, 2}, cind[]{0, 1, 0};
+        double cval[]{1, 1, 1}, rhs[]{1, 0};
+        char senses[]{SOLVER_GREATER_EQUAL, SOLVER_LESS_EQUAL};
+        char r0[] = "r_keep", r1[] = "r_drop";
+        char *rnames[]{r0, r1};
+        SAFE_SOLVER(s.addConstraints(2, 3, cbeg, cind, cval, senses, rhs, rnames))
+        SAFE_SOLVER(s.updateModel())
+        SAFE_SOLVER(s.mipOptimize())
+        optimal(s, 3.0);
+
+        int drop = 1;
+        SAFE_SOLVER(s.delConstraints(1, &drop))
+        SAFE_SOLVER(s.updateModel())
+        const char *mipFile = "routeopt-mip-del.lp";
+        std::remove(mipFile);
+        SAFE_SOLVER(s.write(mipFile))
+        std::remove(mipFile);
+        SAFE_SOLVER(s.mipOptimize())
+        optimal(s, 2.0);
+        SAFE_SOLVER(s.setEnvMIPGap(1e-10, false))
+        SAFE_SOLVER(s.setEnvTimeLimit(30))
+        SAFE_SOLVER(s.mipOptimize())
+        optimal(s, 2.0);
+        SAFE_SOLVER(s.freeModel())
+    }
+}
+
 int main() {
     Solver env{};
     SAFE_SOLVER(env.loadEnv(nullptr))
@@ -498,6 +642,7 @@ int main() {
     statuses(env);
     sortedMatrixAfterDeletes(env);
     strongBranching(env);
+    bulkCoeffsAndHardening(env);
     env.freeEnv();
     std::cout << "PASS: LP, basis, edits, duals, MIP, cutoff, MPS and statuses\n";
 }

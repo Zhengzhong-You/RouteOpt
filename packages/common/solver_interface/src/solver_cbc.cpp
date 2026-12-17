@@ -7,6 +7,9 @@
 
 #include "native.hpp"
 #include <CbcModel.hpp>
+#ifdef _WIN32
+#include <ClpFactorization.hpp>
+#endif
 #include <CoinMpsIO.hpp>
 #include <OsiClpSolverInterface.hpp>
 #include <filesystem>
@@ -22,8 +25,12 @@ namespace RouteOpt {
     struct SOLVERmodel {
         std::unique_ptr<OsiClpSolverInterface> root{std::make_unique<OsiClpSolverInterface>()};
         std::unique_ptr<CbcModel> ip;
-        // OsiClp does not invalidate its row cache after modifyCoefficient().
+        // OsiClp does not invalidate its row cache after small modifyCoefficient() calls.
         std::unique_ptr<CoinPackedMatrix> byRow;
+        bool dirtyRowCache = false;
+#ifdef _WIN32
+        int defaultDenseThreshold = -1;
+#endif
         // Snapshot of CLP's status array before appending temporary rows (e.g.,
         // strong-branching probes). Deleting or flipping a nonbasic appended row
         // leaves CLP with an inconsistent/suboptimal basis; restoring the parent
@@ -86,7 +93,8 @@ namespace RouteOpt {
             return 0;
         }
         int matrix(const CoinPackedMatrix &a, int *nz, int *beg, int *ind, double *v, int i, int n) {
-            if (i < 0 || n < 0 || i > a.getMajorDim()-n) return -1;
+            if (n <= 0) { *nz = 0; return 0; }
+            if (i < 0 || i > a.getMajorDim()-n) return -1;
             *nz = 0;
             if (!beg && !i && n == a.getMajorDim()) {
                 *nz = a.getNumElements();
@@ -146,6 +154,9 @@ namespace RouteOpt {
         child->integers = model->integers;
         child->lower = model->lower;
         child->upper = model->upper;
+#ifdef _WIN32
+        child->defaultDenseThreshold = model->defaultDenseThreshold;
+#endif
         return child.release();
     }
 
@@ -180,6 +191,11 @@ namespace RouteOpt {
         }
         auto *fp = std::fopen(file, "w+b");
         if (!fp) return -1;
+        if (model->dirtyRowCache) {
+            CoinPackedMatrix copy(*model->lp().matrix());
+            model->osi().replaceMatrix(copy);
+            model->dirtyRowCache = false;
+        }
         model->osi().writeLp(fp, 1e-10, 10, 15, model->osi().getObjSense(), false);
         // CoinLpIO writes a Minimize header even when asked for maximization coefficients.
         if (model->osi().getObjSense() < 0) {
@@ -207,6 +223,7 @@ namespace RouteOpt {
         int first = osi.getNumCols();
         model->clearSavedBasis();
         model->byRow.reset();
+        model->dirtyRowCache = false;
         if ((!lb || !obj) && int(model->zeros.size()) < n) model->zeros.resize(n);
         if (!ub && int(model->infinity.size()) < n) model->infinity.resize(n, COIN_DBL_MAX);
         osi.addCols(n, model->sparseStarts(n, nz, beg), ind, val, lb ? lb : model->zeros.data(),
@@ -225,6 +242,7 @@ namespace RouteOpt {
         int first = osi.getNumRows();
         int cols = osi.getNumCols();
         model->byRow.reset();
+        model->dirtyRowCache = false;
         if (!(model->savedRows == first && model->savedCols == cols && !model->savedStatus.empty())) {
             auto &lp = model->lp();
             if (!model->integers && lp.statusExists() && lp.statusArray()) {
@@ -295,6 +313,7 @@ namespace RouteOpt {
         }
         model->clearSavedBasis();
         model->byRow.reset();
+        model->dirtyRowCache = false;
         model->osi().deleteCols(n, ids);
         return 0;
     }
@@ -303,6 +322,7 @@ namespace RouteOpt {
         if (n) {
             model->edit();
             model->byRow.reset();
+            model->dirtyRowCache = false;
             bool onlyAppended = !model->savedStatus.empty();
             for (int k = 0; onlyAppended && k < n; ++k) {
                 if (ids[k] < model->savedRows) onlyAppended = false;
@@ -326,6 +346,7 @@ namespace RouteOpt {
         return matrix(*model->lp().matrix(), nz, beg, ind, v, i, n);
     }
     int Solver::getConstraints(int *nz, int *beg, int *ind, double *v, int i, int n) const {
+        if (n <= 0) { *nz = 0; return 0; }
         if (!beg && i == 0 && n == model->lp().numberRows()) {
             *nz = model->lp().getNumElements();
             return 0;
@@ -338,6 +359,7 @@ namespace RouteOpt {
     }
     int Solver::changeCoeffs(int n, int *rows, int *cols, double *v) {
         available = false;
+        if (n <= 0) return 0;
         model->edit();
         model->byRow.reset();
         bool touchedAppended = false;
@@ -346,7 +368,30 @@ namespace RouteOpt {
                 if (rows[k] < model->savedRows) model->clearSavedBasis();
                 else touchedAppended = true;
             }
-            model->osi().modifyCoefficient(rows[k], cols[k], v[k]);
+        }
+        if (n > 64) {
+            // Bulk CSC rebuild avoids O(n * nnz) shifts in OsiClp::modifyCoefficient
+            // (cuts A-n37-k6 changeCoeffs from ~23s to ~0.01s) and refreshes OsiClp's row cache.
+            auto &lp = model->lp();
+            const auto *mat = lp.matrix();
+            std::vector<CoinBigIndex> newStarts;
+            std::vector<int> newInds;
+            std::vector<double> newVals;
+            if (!rebuildCscWithUpdates(
+                    lp.numberRows(), lp.numberColumns(),
+                    mat->getVectorStarts(), mat->getVectorLengths(),
+                    mat->getIndices(), mat->getElements(),
+                    n, rows, cols, v,
+                    newStarts, newInds, newVals))
+                return -1;
+            CoinPackedMatrix packed(true, lp.numberRows(), lp.numberColumns(),
+                                    static_cast<CoinBigIndex>(newInds.size()),
+                                    newVals.data(), newInds.data(), newStarts.data(), nullptr);
+            model->osi().replaceMatrix(packed);
+            model->dirtyRowCache = false;
+        } else {
+            for (int k = 0; k < n; ++k) model->osi().modifyCoefficient(rows[k], cols[k], v[k]);
+            model->dirtyRowCache = true;
         }
         if (touchedAppended && !model->savedStatus.empty()) model->restoreAppendedBasis = true;
         return 0;
@@ -450,6 +495,15 @@ namespace RouteOpt {
                     for (int r = model->savedRows; r < nr; ++r) lp.setRowStatus(r, ClpSimplex::basic);
                 }
             }
+#ifdef _WIN32
+            // Windows conda-forge OpenBLAS 0.3.34 segfaults in dgetrf_single when CLP's
+            // CoinFactorization switches to dense LAPACK on blocks >= 312 rows. Keep dense
+            // LAPACK below 300 rows and use CLP's sparse Markowitz LU at >= 300 rows.
+            if (auto *fac = lp.factorization()) {
+                if (model->defaultDenseThreshold < 0) model->defaultDenseThreshold = fac->denseThreshold();
+                fac->setDenseThreshold(lp.numberRows() >= 300 ? 0 : model->defaultDenseThreshold);
+            }
+#endif
             if (method == SOLVER_PRIMAL_SIMPLEX) lp.primal();
             else lp.dual();
             available = lp.isProvenOptimal();
@@ -466,6 +520,11 @@ namespace RouteOpt {
         }
 
         model->edit();
+        if (model->dirtyRowCache) {
+            CoinPackedMatrix copy(*model->lp().matrix());
+            model->osi().replaceMatrix(copy);
+            model->dirtyRowCache = false;
+        }
         if (!model->ip) {
             model->ip = std::make_unique<CbcModel>();
             OsiSolverInterface *root = model->root.release();
@@ -485,6 +544,12 @@ namespace RouteOpt {
         // CBC can return a working solver whose bounds are fixed at the incumbent.
         const int nc = ip.getNumCols();
         std::vector<double> lo(ip.getColLower(), ip.getColLower()+nc), hi(ip.getColUpper(), ip.getColUpper()+nc);
+#ifdef _WIN32
+        if (auto *fac = model->lp().factorization()) {
+            if (model->defaultDenseThreshold < 0) model->defaultDenseThreshold = fac->denseThreshold();
+            fac->setDenseThreshold(model->lp().numberRows() >= 300 ? 0 : model->defaultDenseThreshold);
+        }
+#endif
         ip.branchAndBound();
         model->searched = true;
         available = ip.bestSolution() != nullptr;

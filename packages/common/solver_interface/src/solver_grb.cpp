@@ -307,6 +307,7 @@ namespace RouteOpt {
                            double *const cval,
                            int start,
                            int len) const {
+        if (len <= 0) { *numnzP = 0; return 0; }
         auto error = GRBgetconstrs(model, numnzP, cbeg, cind, cval, start, len);
         if (!error) sortSparseEntries(len, cbeg, *numnzP, cind, cval);
         return error;
@@ -319,6 +320,7 @@ namespace RouteOpt {
                     double *const vval,
                     int start,
                     int len) const {
+        if (len <= 0) { *numnzP = 0; return 0; }
         auto error = GRBgetvars(model, numnzP, vbeg, vind, vval, start, len);
         if (!error) sortSparseEntries(len, vbeg, *numnzP, vind, vval);
         return error;
@@ -326,6 +328,7 @@ namespace RouteOpt {
 
     int Solver::XgetConstraints(size_t *const numnzP, size_t *const cbeg,
                                 int *const cind, double *const cval, int start, int len) const {
+        if (len <= 0) { *numnzP = 0; return 0; }
         auto error = GRBXgetconstrs(model, numnzP, cbeg, cind, cval, start, len);
         if (!error) sortSparseEntries(len, cbeg, *numnzP, cind, cval);
         return error;
@@ -333,6 +336,7 @@ namespace RouteOpt {
 
     int Solver::XgetVars(size_t *const numnzP, size_t *const vbeg, int *const vind, double *const vval,
                          int start, int len) const {
+        if (len <= 0) { *numnzP = 0; return 0; }
         auto error = GRBXgetvars(model, numnzP, vbeg, vind, vval, start, len);
         if (!error) sortSparseEntries(len, vbeg, *numnzP, vind, vval);
         return error;

@@ -57,6 +57,7 @@ namespace RouteOpt {
     }
 
     inline void heapSortPairs(int *ind, double *val, size_t len) {
+        if (len < 2) return;
         for (size_t i = len / 2; i-- > 0;) siftDownPairs(ind, val, i, len);
         for (size_t end = len - 1; end > 0; --end) {
             std::swap(ind[0], ind[end]);

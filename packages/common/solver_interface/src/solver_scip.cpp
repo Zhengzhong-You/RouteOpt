@@ -115,8 +115,10 @@ namespace RouteOpt {
                 for (int k = start; k < end; ++k) entries.push_back(vars[ind[k]]);
                 SCIP_CONS *c = nullptr;
                 const auto id = rowId++;
+                const int rowIdx = static_cast<int>(rows.size());
                 const char *label = names ? names[i] : nullptr;
-                if (id < int(rowNames.size()) && !rowNames[id].empty()) label = rowNames[id].c_str();
+                if (!label && rowIdx < int(rowNames.size()) && !rowNames[rowIdx].empty())
+                    label = rowNames[rowIdx].c_str();
                 const auto rowName = label ? label : "r"+std::to_string(id);
                 ROUTEOPT_CHECK(checked(SCIPcreateConsBasicLinear(ip, &c, rowName.c_str(), end-start, entries.data(),
                     nz ? val+start : nullptr, std::max(lo[i], -SCIPinfinity(ip)), std::min(hi[i], SCIPinfinity(ip)))));
@@ -376,7 +378,7 @@ namespace RouteOpt {
 
     namespace {
         int matrix(SCIP_LPI *lp, bool cols, int *nz, int *beg, int *ind, double *v, int i, int n) {
-            if (!n) { *nz = 0; return 0; }
+            if (n <= 0) { *nz = 0; return 0; }
             auto query = cols ? SCIPlpiGetCols : SCIPlpiGetRows;
             if (beg && ind && v) {
                 ROUTEOPT_CHECK(checked(query(lp, i, i+n-1, nullptr, nullptr, nz, beg, ind, v)));
@@ -562,6 +564,8 @@ namespace RouteOpt {
 
         ROUTEOPT_CHECK(model->ensureIP(env->log));
         auto *ip = model->ip;
+        // Re-solving after changing MIP limits/gap/tolerances requires returning to PROBLEM stage.
+        if (settingsChanged) ROUTEOPT_CHECK(model->edit());
         SCIPsetMessagehdlrQuiet(ip, !options.output);
         ROUTEOPT_CHECK(checked(SCIPsetRealParam(ip, "limits/gap", options.gap)));
         ROUTEOPT_CHECK(checked(SCIPsetRealParam(ip, "numerics/feastol",
@@ -575,6 +579,7 @@ namespace RouteOpt {
             ROUTEOPT_CHECK(model->edit());
             ROUTEOPT_CHECK(checked(SCIPsetObjlimit(ip, cutoff)));
         }
+        settingsChanged = false;
         ROUTEOPT_CHECK(checked(SCIPsolve(ip)));
         switch (SCIPgetStatus(ip)) {
             case SCIP_STATUS_OPTIMAL:

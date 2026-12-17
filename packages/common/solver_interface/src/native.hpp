@@ -78,4 +78,124 @@ namespace RouteOpt {
         }
         return 0;
     }
+
+    // Apply a batch of matrix coefficient updates in O(nnz + n log(n/nc)) by rebuilding
+    // column-major CSC storage in one pass (last-write-wins on duplicate (row, col),
+    // exact 0.0 entries removed, row indices sorted per column). Avoids O(n * nnz)
+    // element shifts in solvers without a native bulk coefficient update API.
+    template<class InOffset, class OutOffset>
+    inline bool rebuildCscWithUpdates(
+        int nr, int nc,
+        const InOffset *oldStarts, const int *oldLens,
+        const int *oldInds, const double *oldVals,
+        int n, const int *rows, const int *cols, const double *vals,
+        std::vector<OutOffset> &newStarts,
+        std::vector<int> &newInds,
+        std::vector<double> &newVals) {
+        if (nr < 0 || nc < 0 || n < 0) return false;
+        std::vector<int> colCount(nc, 0);
+        for (int k = 0; k < n; ++k) {
+            if (rows[k] < 0 || rows[k] >= nr || cols[k] < 0 || cols[k] >= nc) return false;
+            ++colCount[cols[k]];
+        }
+        std::vector<int> colOff(nc + 1, 0);
+        for (int j = 0; j < nc; ++j) colOff[j + 1] = colOff[j] + colCount[j];
+        std::vector<int> order(n);
+        std::vector<int> cursor = colOff;
+        for (int k = 0; k < n; ++k) order[cursor[cols[k]]++] = k;
+
+        size_t estNnz = 0;
+        if (nc > 0) {
+            if (oldLens) {
+                for (int j = 0; j < nc; ++j) estNnz += static_cast<size_t>(oldLens[j]);
+            } else {
+                estNnz = static_cast<size_t>(oldStarts[nc]);
+            }
+        }
+        newStarts.assign(nc + 1, OutOffset{0});
+        newInds.clear();
+        newVals.clear();
+        newInds.reserve(estNnz + static_cast<size_t>(n / 4));
+        newVals.reserve(estNnz + static_cast<size_t>(n / 4));
+
+        std::vector<std::pair<int, double>> upd, oldCol;
+        for (int j = 0; j < nc; ++j) {
+            newStarts[j] = static_cast<OutOffset>(newInds.size());
+            const size_t ob = static_cast<size_t>(oldStarts[j]);
+            const size_t oe = oldLens ? (ob + static_cast<size_t>(oldLens[j])) : static_cast<size_t>(oldStarts[j + 1]);
+            const int b = colOff[j], e = colOff[j + 1];
+            if (b == e) {
+                if (oe > ob) {
+                    newInds.insert(newInds.end(), oldInds + ob, oldInds + oe);
+                    newVals.insert(newVals.end(), oldVals + ob, oldVals + oe);
+                }
+                continue;
+            }
+            upd.clear();
+            upd.reserve(static_cast<size_t>(e - b));
+            for (int p = b; p < e; ++p) {
+                const int k = order[p];
+                upd.emplace_back(rows[k], vals[k]);
+            }
+            std::stable_sort(upd.begin(), upd.end(),
+                             [](const auto &a, const auto &c) { return a.first < c.first; });
+            size_t w = 0;
+            for (size_t r = 0; r < upd.size(); ++r) {
+                if (r + 1 < upd.size() && upd[r].first == upd[r + 1].first) continue;
+                upd[w++] = upd[r];
+            }
+            upd.resize(w);
+
+            bool oldSorted = true;
+            for (size_t p = ob + 1; p < oe; ++p) {
+                if (oldInds[p - 1] > oldInds[p]) { oldSorted = false; break; }
+            }
+            if (!oldSorted) {
+                oldCol.clear();
+                oldCol.reserve(oe - ob);
+                for (size_t p = ob; p < oe; ++p) oldCol.emplace_back(oldInds[p], oldVals[p]);
+                std::sort(oldCol.begin(), oldCol.end(),
+                          [](const auto &a, const auto &c) { return a.first < c.first; });
+            }
+            const size_t on = oe - ob;
+            auto oldRow = [&](size_t idx) { return oldSorted ? oldInds[ob + idx] : oldCol[idx].first; };
+            auto oldVal = [&](size_t idx) { return oldSorted ? oldVals[ob + idx] : oldCol[idx].second; };
+            size_t oi = 0, ui = 0;
+            while (oi < on && ui < upd.size()) {
+                const int rOld = oldRow(oi), rUpd = upd[ui].first;
+                if (rOld < rUpd) {
+                    newInds.push_back(rOld);
+                    newVals.push_back(oldVal(oi));
+                    ++oi;
+                } else if (rUpd < rOld) {
+                    if (upd[ui].second != 0.0) {
+                        newInds.push_back(rUpd);
+                        newVals.push_back(upd[ui].second);
+                    }
+                    ++ui;
+                } else {
+                    if (upd[ui].second != 0.0) {
+                        newInds.push_back(rUpd);
+                        newVals.push_back(upd[ui].second);
+                    }
+                    ++oi;
+                    ++ui;
+                }
+            }
+            while (oi < on) {
+                newInds.push_back(oldRow(oi));
+                newVals.push_back(oldVal(oi));
+                ++oi;
+            }
+            while (ui < upd.size()) {
+                if (upd[ui].second != 0.0) {
+                    newInds.push_back(upd[ui].first);
+                    newVals.push_back(upd[ui].second);
+                }
+                ++ui;
+            }
+        }
+        newStarts[nc] = static_cast<OutOffset>(newInds.size());
+        return true;
+    }
 }
