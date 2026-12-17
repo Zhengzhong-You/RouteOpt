@@ -16,7 +16,9 @@ if (ENABLE_VALGRIND_MEM_CHECK)
 endif ()
 
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
+if (NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
+endif ()
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../external external_build)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../common common_build)
@@ -34,7 +36,6 @@ include_directories(
         ${BOOST_INCLUDE_DIRS} # no lib
         ${EIGEN_INCLUDE_DIRS} # no lib
         ${CVRPSEP_INCLUDE_DIRS}
-        ${GUROBI_INCLUDE_DIRS}
         ${XGB_INCLUDE_DIRS}
         ${HGS_INCLUDE_DIRS}
 )
@@ -92,7 +93,6 @@ target_link_libraries(${PROJECT_NAME}
         ROUNDED_CAP_CUTS_INCLUDES
         RANK1_CUTS_INCLUDES
         DELUXING_INCLUDES
-        ${GUROBI_LIBRARIES}
         ${CVRPSEP_LIBRARIES}
         ${XGB_LIBRARIES}
         ${HGS_LIBRARIES}

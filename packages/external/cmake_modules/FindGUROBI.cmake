@@ -1,6 +1,14 @@
 # FindGUROBI.cmake
 
-set(GUROBI_ROOT "/Library/gurobi1300/macos_universal2")
+if (NOT GUROBI_ROOT)
+    set(GUROBI_ROOT "$ENV{GUROBI_ROOT}")
+endif ()
+if (NOT GUROBI_ROOT)
+    set(GUROBI_ROOT "$ENV{GUROBI_HOME}")
+endif ()
+if (NOT GUROBI_ROOT)
+    set(GUROBI_ROOT "/Library/gurobi1300/macos_universal2")
+endif ()
 
 if (EXISTS "${GUROBI_ROOT}")
     set(GUROBI_FOUND TRUE)

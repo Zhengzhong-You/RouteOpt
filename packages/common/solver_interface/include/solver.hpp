@@ -10,40 +10,66 @@
  * @brief Solver interface for RouteOpt.
  *
  * This header defines the Solver class, which provides a unified interface for different optimization solvers.
- * It abstracts the interactions with various solver backends (Gurobi, CPLEX, MindOpt) based on the SOLVER_TYPE macro.
+ * It abstracts the interactions with various solver backends based on the SOLVER_TYPE macro.
  */
 
 #ifndef ROUTE_OPT_SOLVER_HPP
 #define ROUTE_OPT_SOLVER_HPP
 
 #include "solver_macro.hpp"
+#include <cstddef>
 #if SOLVER_TYPE == 0
-#include "solver_grb.hpp"
+#include "gurobi_c.h"
 #elif SOLVER_TYPE == 1
-#include "solver_cplex.hpp"
+#include <ilcplex/cplex.h>
+#include <type_traits>
+#include <memory>
 #elif SOLVER_TYPE == 2
-#include "solver_mindopt.hpp"
+#include <Mindopt.h>
+#elif SOLVER_TYPE == 3
+#include <copt.h>
+#include <string>
 #endif
 
 namespace RouteOpt {
+#if SOLVER_TYPE == 0
+    using SOLVERmodel = GRBmodel;
+    using SOLVERenv = GRBenv;
+#elif SOLVER_TYPE == 1
+    using SOLVERmodel = std::remove_pointer_t<CPXLPptr>;
+    using SOLVERenv = std::remove_pointer_t<CPXENVptr>;
+#elif SOLVER_TYPE == 2
+    using SOLVERmodel = MDOmodel;
+    using SOLVERenv = MDOenv;
+#elif SOLVER_TYPE == 3
+    using SOLVERmodel = copt_prob;
+    using SOLVERenv = copt_env;
+#else
+    struct SOLVERmodel;
+    struct SOLVERenv;
+#endif
+
+    // Keep the public values independent of each vendor's API.
+    constexpr char SOLVER_EQUAL = '=', SOLVER_GREATER_EQUAL = '>', SOLVER_LESS_EQUAL = '<';
+    constexpr char SOLVER_BINARY = 'B', SOLVER_INTEGER = 'I', SOLVER_CONTINUOUS = 'C';
+    constexpr int SOLVER_OPTIMAL = 2, SOLVER_MIP_INFEASIBLE = 3, SOLVER_INF_OR_UNBD = 4;
+    constexpr int SOLVER_UNBOUNDED = 5, SOLVER_CUTOFF = 6, SOLVER_TIME_LIMIT = 9;
+    constexpr int SOLVER_NUMERIC = 12, SOLVER_SUBOPTIMAL = 13, SOLVER_INTERRUPTED = 11;
+    constexpr int SOLVER_PRIMAL_SIMPLEX = 0, SOLVER_DUAL_SIMPLEX = 1, SOLVER_BARRIER = 2;
+    constexpr int SOLVER_CROSSOVER_DOWN = 0, SOLVER_CROSSOVER_DEFAULT = -1;
+    constexpr int SOLVER_MIN_SENSE = 1, SOLVER_MAX_SENSE = -1;
+    constexpr double SOLVER_INFINITY = 1e100;
     /**
      * @brief The Solver class provides a unified interface for different optimization solvers.
      *
-     * This class abstracts the interactions with various solver backends (Gurobi, CPLEX, MindOpt)
+     * This class abstracts the interactions with various solver backends
      * based on the SOLVER_TYPE macro. It offers methods for model creation, updating, optimization,
      * and querying solution information.
      */
     class Solver {
     public:
-#if SOLVER_TYPE == 0
-        SOLVERmodel *model; ///< Pointer to the solver model (Gurobi model).
-        SOLVERenv *env; ///< Pointer to the solver environment.
-#elif SOLVER_TYPE == 1
-    SOLVERmodel model;   ///< Solver model instance (CPLEX model).
-    SOLVERenv env;       ///< Solver environment instance.
-#elif SOLVER_TYPE == 2
-    Mindo::LinearModel model;  ///< MindOpt linear model.
-#endif
+        SOLVERmodel *model{};
+        SOLVERenv *env{};
 
         /**
          * @brief Retrieve solution values from the solution pool.
@@ -282,13 +308,13 @@ namespace RouteOpt {
          * @brief Copy the current solver instance into another solver.
          * @param solver Pointer to the solver instance to be populated.
          */
-        void getSolver(Solver *solver);
+        void getSolver(const Solver *solver);
 
         /**
          * @brief Copy the current solver environment into another solver.
          * @param solver Pointer to the solver instance to be populated.
          */
-        void getEnv(Solver *solver);
+        void getEnv(const Solver *solver);
 
         /**
          * @brief Retrieve the reduced costs for decision variables.
@@ -664,30 +690,32 @@ namespace RouteOpt {
          */
         int readModel(const char *filename);
 
-#if SOLVER_TYPE == 0
-        /**
-         * @brief Create a copy of the current solver model.
-         * @return Pointer to the copied solver model.
-         */
         [[nodiscard]] SOLVERmodel *copyModel() const;
+        [[nodiscard]] SOLVERenv *passEnv() const { return env; }
 
-        /**
-         * @brief Retrieve the current solver environment.
-         * @return Pointer to the solver environment.
-         */
-        [[nodiscard]] SOLVERenv *passEnv() const;
-#elif SOLVER_TYPE == 1
-    /**
-     * @brief Create a copy of the current solver model.
-     * @return A copy of the solver model.
-     */
-    SOLVERmodel copyModel() const;
-#elif SOLVER_TYPE == 2
-    /**
-     * @brief Create a copy of the current solver.
-     * @return Pointer to the copied Solver instance.
-     */
-    Solver* copyModel() const;
+#if SOLVER_TYPE != 0
+    private:
+        struct Parameters {
+            int threads = 1, output = 1, rays = 0;
+            int method = SOLVER_DUAL_SIMPLEX, crossover = SOLVER_CROSSOVER_DEFAULT;
+            double gap = 1e-9, feasibility = 1e-7, integrality = 1e-7;
+            double cutoff = SOLVER_INFINITY, seconds = SOLVER_INFINITY;
+        };
+#if SOLVER_TYPE == 3
+        std::string logFile;
+#endif
+        Parameters defaults{};
+        mutable Parameters options{};
+        mutable bool settingsChanged = true;
+        static constexpr int MIP_METHOD = -3;
+        mutable int lastMethod = -2;
+#if SOLVER_TYPE == 1
+        // A CPLEX environment can be shared by models with different settings.
+        std::shared_ptr<SOLVERmodel *> activeModel;
+#endif
+        mutable int status = 0;
+        mutable bool available = false;
+        int solve(int method) const;
 #endif
     };
 } // namespace RouteOpt

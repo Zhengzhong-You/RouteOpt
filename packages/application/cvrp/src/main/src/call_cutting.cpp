@@ -39,7 +39,7 @@ namespace RouteOpt::Application::CVRP {
 
             if (rollback_solver.model) {
                 node->refSolver().freeModel();
-                node->refSolver().model = rollback_solver.copyModel();
+                node->refSolver().getSolver(&rollback_solver);
                 SAFE_SOLVER(node->refSolver().reoptimize(SOLVER_BARRIER))
                 node->refCols() = rollback_cols;
                 node->refRCCs() = rollback_rccs;
@@ -450,7 +450,7 @@ namespace RouteOpt::Application::CVRP {
 
         if (limited_memory_type != Rank1Cuts::Separation::MemoryType::NODE_MEMORY) {
             if (rollback_solver.model) rollback_solver.freeModel();
-            rollback_solver.model = node->refSolver().copyModel();
+            rollback_solver.getSolver(&node->refSolver());
             rollback_cols = cols;
             rollback_rccs = node->getRCCs();
             rollback_r1cs = node->getR1Cs();

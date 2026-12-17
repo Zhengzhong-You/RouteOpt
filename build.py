@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
+import argparse
+from pathlib import Path
 import os
 import sys
 import glob
-import re
 import subprocess
 import multiprocessing
 import shutil
+import tempfile
+
+SOLVERS = {
+    "HIGHS": "https://github.com/ERGO-Code/HiGHS/releases/latest",
+    "SCIP": "https://www.scipopt.org/#download",
+    "CLP": "https://github.com/coin-or/Clp",
+    "CBC": "https://github.com/coin-or/Cbc",
+    "GUROBI": "https://www.gurobi.com/product/download-center/",
+    "CPLEX": "https://www.ibm.com/support/pages/node/138207",
+    "COPT": "https://copt.shanshu.ai/copt",
+    "MINDOPT": "https://mindopt.tech/solver",
+}
 
 
 def run_cmd(cmd, cwd=None):
@@ -107,60 +120,12 @@ def resolve_gurobi_root(gurobi_path):
     return None
 
 
-def find_gurobi_libs(lib_dir):
-    patterns = (
-        "libgurobi[0-9]*.so",
-        "libgurobi[0-9]*.dylib",
-        "libgurobi[0-9]*.a",
-        "gurobi[0-9]*.lib",
-        "libgurobi[0-9]*.lib",
-    )
-    libs = []
-    for pattern in patterns:
-        libs.extend(glob.glob(os.path.join(lib_dir, pattern)))
-    return [lib for lib in libs if "_light" not in os.path.basename(lib)]
-
-
-def update_cmake(gurobi_path):
-    cmake_file = os.path.join("packages", "external", "cmake_modules", "FindGUROBI.cmake")
-    if not os.path.exists(cmake_file):
-        print(f"Missing {cmake_file}")
-        sys.exit(1)
-
-    with open(cmake_file, "r") as f:
-        content = f.read()
-
-    # Use forward slashes for CMake and avoid backslash escapes in regex replacement.
-    cmake_root = gurobi_path.replace("\\", "/")
-    new_root_line = f'set(GUROBI_ROOT "{cmake_root}")'
-    content = re.sub(
-        r'set\s*\(\s*GUROBI_ROOT\s*".*?"\s*\)',
-        lambda _m: new_root_line,
-        content,
-    )
-
-    lib_dir = os.path.join(gurobi_path, "lib")
-    if not os.path.exists(lib_dir):
-        print(f"Library dir not found: {lib_dir}")
-        sys.exit(1)
-
-    libs = find_gurobi_libs(lib_dir)
-    if not libs:
-        print(f"No suitable libgurobi* found in {lib_dir}")
-        sys.exit(1)
-
-    # Best-effort update if the FindGUROBI module still uses a fixed library name.
-    libs.sort()
-    lib_file = os.path.basename(libs[-1])
-    content = re.sub(
-        r'(find_library\s*\(\s*GUROBI_LIBRARY\s*\n\s*NAMES\s+)[^\n]+',
-        r'\1' + lib_file,
-        content,
-        flags=re.MULTILINE,
-    )
-    with open(cmake_file, "w") as f:
-        f.write(content)
-    print("Updated FindGUROBI.cmake.")
+def update_cmake(gurobi_path, solver="GUROBI"):
+    # Keep machine-specific defaults out of tracked CMake files.
+    with open(os.path.join("packages", "common", "solver.local"), "w", encoding="utf-8") as f:
+        print(solver, file=f)
+        if gurobi_path:
+            print(Path(gurobi_path).resolve().as_posix(), file=f)
 
 
 def ensure_xgboost_version(ext_dir, version_tag):
@@ -254,15 +219,41 @@ def build_cvrpsep():
 
 
 def main():
-    gurobi_path = input("Enter Gurobi installation path: ").strip()
-    if not os.path.exists(gurobi_path):
-        print("Gurobi path does not exist. Exiting.")
-        sys.exit(1)
-    gurobi_root = resolve_gurobi_root(gurobi_path)
-    if not gurobi_root:
-        print("Gurobi root not found. Please provide the platform folder (e.g., linux64 or macos_universal2).")
-        sys.exit(1)
-    update_cmake(gurobi_root)
+    parser = argparse.ArgumentParser(description="Build RouteOpt dependencies")
+    parser.add_argument("--list-solvers", action="store_true", help="Show official download and license pages")
+    parser.add_argument("--solver", type=str.upper, default="GUROBI", choices=SOLVERS)
+    parser.add_argument("--check", action="store_true",
+                        help="Compile and run the LP/MIP test only, without building CVRP")
+    args = parser.parse_args()
+    if args.list_solvers:
+        for name, url in SOLVERS.items():
+            print(f"{name:<9} {url}")
+        print("CLP and CBC select the same backend (CLP for LP, CBC for MIP).")
+        print("Install the selected solver SDK. Use --solver NAME --check to build and run the LP/MIP test.")
+        return
+    solver = args.solver
+    if args.check:
+        print(f"Checking {solver}  {SOLVERS[solver]}", flush=True)
+        with tempfile.TemporaryDirectory() as build:
+            subprocess.run(["cmake", "-S", "packages/common", "-B", build,
+                            f"-DROUTEOPT_SOLVER={solver}", "-DCMAKE_BUILD_TYPE=Release"], check=True)
+            subprocess.run(["cmake", "--build", build, "--config", "Release", "--parallel", "2"], check=True)
+            sys.exit(subprocess.call(["ctest", "-C", "Release", "--output-on-failure"], cwd=build))
+
+    gurobi_root = None
+    if solver == "GUROBI":
+        gurobi_path = os.getenv("GUROBI_ROOT") or os.getenv("GUROBI_HOME")
+        if not gurobi_path and is_gurobi_root("opt/gurobi"):
+            gurobi_path = "opt/gurobi"
+        if not gurobi_path:
+            gurobi_path = input("Enter Gurobi installation path: ").strip()
+        if not os.path.exists(gurobi_path):
+            print("Gurobi path does not exist. Exiting.")
+            sys.exit(1)
+        gurobi_root = resolve_gurobi_root(gurobi_path)
+        if not gurobi_root:
+            print("Gurobi root not found. Please provide the platform folder (e.g., linux64 or macos_universal2).")
+            sys.exit(1)
 
     XGB_VERSION = "v2.0.0"
     ext_dir = os.path.join("packages", "external")
@@ -273,7 +264,8 @@ def main():
     build_hgs()
     build_cvrpsep()
 
-    print("Build process completed successfully.")
+    update_cmake(gurobi_root, solver)
+    print(f"Next: cmake -S packages/application/cvrp -B packages/application/cvrp/build -DROUTEOPT_SOLVER={solver}")
 
 
 if __name__ == '__main__':

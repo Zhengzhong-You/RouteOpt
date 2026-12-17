@@ -1,0 +1,356 @@
+// RouteOpt - GPL-3.0
+#include "solver.hpp"
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+
+using namespace RouteOpt;
+
+#define REQUIRE(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
+static void near(double value, double expected) {
+    if (!(std::abs(value - expected) < 1e-6))
+        throw std::runtime_error(std::to_string(value) + " != " + std::to_string(expected));
+}
+
+static void optimal(Solver &s, double expected) {
+    int status;
+    SAFE_SOLVER(s.getStatus(&status))
+    REQUIRE(status == SOLVER_OPTIMAL);
+    double obj;
+    SAFE_SOLVER(s.getObjVal(&obj))
+    near(obj, expected);
+}
+
+static void columnGeneration(Solver &environment) {
+    Solver s{};
+    s.getEnv(&environment);
+    double cost = 10, one = 1;
+    int row = 0;
+    SAFE_SOLVER(s.newModel("cg", 1, &cost, nullptr, nullptr, nullptr, nullptr))
+    SAFE_SOLVER(s.addConstraint(1, &row, &one, SOLVER_GREATER_EQUAL, 1, nullptr))
+    auto *original = s.model;
+    SAFE_SOLVER(s.reoptimize())
+    for (int round = 1; round <= 8; ++round) {
+        double price;
+        SAFE_SOLVER(s.getDual(0, 1, &price))
+        near(price, cost);
+        cost -= 1;
+        SAFE_SOLVER(s.addVar(1, &row, &one, cost, 0, SOLVER_INFINITY, SOLVER_CONTINUOUS, nullptr))
+        SAFE_SOLVER(s.updateModel())
+        SAFE_SOLVER(s.reoptimize(SOLVER_PRIMAL_SIMPLEX))
+        REQUIRE(s.model == original);
+        optimal(s, cost);
+        double reduced;
+        SAFE_SOLVER(s.getRC(round-1, 1, &reduced))
+        near(reduced, 1);
+    }
+    int remove[]{1, 4, 7};
+    SAFE_SOLVER(s.delVars(3, remove))
+    SAFE_SOLVER(s.updateModel())
+    SAFE_SOLVER(s.reoptimize())
+    REQUIRE(s.model == original);
+    optimal(s, 2);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void master(Solver &environment) {
+    Solver s{};
+    s.getEnv(&environment);
+    SAFE_SOLVER(s.newModel("master", 0, nullptr, nullptr, nullptr, nullptr, nullptr))
+    char senses[]{SOLVER_GREATER_EQUAL, SOLVER_LESS_EQUAL};
+    double rhs[]{3, 4};
+    SAFE_SOLVER(s.addConstraints(2, 0, nullptr, nullptr, nullptr, senses, rhs, nullptr))
+    size_t start[]{0, 2};
+    int index[]{0, 1, 0, 1};
+    double val[]{2, 1, 1, 1}, obj[]{2, 3};
+    SAFE_SOLVER(s.XaddVars(2, 4, start, index, val, obj, nullptr, nullptr, nullptr, nullptr))
+    SAFE_SOLVER(s.updateModel())
+    SAFE_SOLVER(s.reoptimize())
+    optimal(s, 3);
+    double x[2], pi[2], rc[2], slack[2];
+    SAFE_SOLVER(s.getX(0, 2, x))
+    SAFE_SOLVER(s.getDual(0, 2, pi))
+    SAFE_SOLVER(s.getRC(0, 2, rc))
+    SAFE_SOLVER(s.getSlack(0, 2, slack))
+    near(x[0], 1.5); near(x[1], 0);
+    near(pi[0], 1); near(pi[1], 0);
+    near(rc[0], 0); near(rc[1], 2);
+    near(slack[0], 0); near(slack[1], 2.5);
+    int vb[2], cb[2];
+    SAFE_SOLVER(s.getVBasis(0, 2, vb))
+    SAFE_SOLVER(s.getCBasis(0, 2, cb))
+    REQUIRE(vb[0] == 0 && vb[1] == -1 && cb[0] == -1 && cb[1] == 0);
+    SAFE_SOLVER(s.setVBasis(0, 2, vb))
+    SAFE_SOLVER(s.setCBasis(0, 2, cb))
+    SAFE_SOLVER(s.reoptimize(SOLVER_PRIMAL_SIMPLEX))
+    optimal(s, 3);
+    size_t nz, offsets[2];
+    int indices[4];
+    double values[4];
+    SAFE_SOLVER(s.XgetVars(&nz, nullptr, nullptr, nullptr, 0, 2))
+    REQUIRE(nz == 4);
+    SAFE_SOLVER(s.XgetVars(&nz, offsets, indices, values, 0, 2))
+    REQUIRE(nz == 4 && offsets[1] == 2 && indices[1] == 1);
+    SAFE_SOLVER(s.XgetConstraints(&nz, nullptr, nullptr, nullptr, 0, 1))
+    REQUIRE(nz == 2);
+    SAFE_SOLVER(s.XgetConstraints(&nz, offsets, indices, values, 0, 1))
+    REQUIRE(nz == 2 && indices[0] == 0 && indices[1] == 1);
+    near(values[0], 2);
+    Solver child{};
+    child.getSolver(&s);
+    REQUIRE(child.model != s.model);
+    SAFE_SOLVER(child.addVar(2, index, val, 1, 0, SOLVER_INFINITY, SOLVER_CONTINUOUS, nullptr))
+    SAFE_SOLVER(child.reoptimize(SOLVER_PRIMAL_SIMPLEX))
+    optimal(child, 1.5);
+    int col = 2, row = 1;
+    SAFE_SOLVER(child.delVars(1, &col))
+    SAFE_SOLVER(child.delConstraints(1, &row))
+    SAFE_SOLVER(child.updateModel())
+    SAFE_SOLVER(child.getNumCol(&col))
+    SAFE_SOLVER(child.getNumRow(&row))
+    REQUIRE(col == 2 && row == 1);
+    double cost = 1, coeff = 3, v;
+    row = 0; col = 1;
+    SAFE_SOLVER(child.changeObj(1, 1, &cost))
+    SAFE_SOLVER(child.XchangeCoeffs(1, &row, &col, &coeff))
+    char eq = SOLVER_EQUAL;
+    SAFE_SOLVER(child.setRhs(0, 1, &eq, rhs))
+    SAFE_SOLVER(child.updateModel())
+    SAFE_SOLVER(child.getCoeff(0, 1, v))
+    near(v, 3);
+    SAFE_SOLVER(child.getSense(0, 1, senses))
+    REQUIRE(senses[0] == eq);
+    SAFE_SOLVER(child.getObj(1, 1, &v))
+    near(v, 1);
+    SAFE_SOLVER(child.setEnvCrossOver(SOLVER_CROSSOVER_DOWN))
+    SAFE_SOLVER(child.reoptimize(SOLVER_BARRIER))
+    optimal(child, 1);
+    SAFE_SOLVER(child.setColUpper(1, 0))
+    SAFE_SOLVER(child.setColLower(0, 0.5))
+    SAFE_SOLVER(child.reoptimize())
+    optimal(child, 3);
+    SAFE_SOLVER(child.removeColUpper(1))
+    SAFE_SOLVER(child.removeColLower(0))
+    SAFE_SOLVER(child.updateModel())
+    SAFE_SOLVER(child.getColUpper(1, &v))
+    REQUIRE(v >= SOLVER_INFINITY);
+    SAFE_SOLVER(child.getColLower(0, &v))
+    REQUIRE(v <= -SOLVER_INFINITY);
+    SAFE_SOLVER(child.freeModel())
+
+    // Same matrix, now binary. An LP relaxation would incorrectly return 3.
+    char binary[]{SOLVER_BINARY, SOLVER_BINARY};
+    SAFE_SOLVER(s.setVTypeArray(0, 2, binary))
+    SAFE_SOLVER(s.mipOptimize())
+    optimal(s, 5);
+    int count;
+    SAFE_SOLVER(s.getSolCount(&count))
+    REQUIRE(count >= 1);
+    SAFE_SOLVER(s.getObjFromPool(0, &v))
+    near(v, 5);
+    SAFE_SOLVER(s.getSolFromPool(0, 0, 2, x))
+    near(x[0], 1); near(x[1], 1);
+    SAFE_SOLVER(s.getSlack(0, 2, slack))
+    near(slack[0], 0); near(slack[1], 2);
+    SAFE_SOLVER(s.setEnvCutoff(4))
+    SAFE_SOLVER(s.mipOptimize())
+    int status;
+    SAFE_SOLVER(s.getStatus(&status))
+    REQUIRE(status == SOLVER_CUTOFF || status == SOLVER_MIP_INFEASIBLE);
+    SAFE_SOLVER(s.setEnvCutoff(SOLVER_INFINITY))
+    char continuous[]{SOLVER_CONTINUOUS, SOLVER_CONTINUOUS};
+    SAFE_SOLVER(s.setVTypeArray(0, 2, continuous))
+    SAFE_SOLVER(s.reoptimize())
+    optimal(s, 3);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void maximization(Solver &environment) {
+    Solver s{};
+    s.getEnv(&environment);
+    double costs[]{1, 3};
+    SAFE_SOLVER(s.newModel("max", 2, costs, nullptr, nullptr, nullptr, nullptr))
+    SAFE_SOLVER(s.setModelSense(SOLVER_MAX_SENSE))
+    size_t start[]{0, 2, 4};
+    int index[]{0, 1, 0, 1, 1};
+    double values[]{2, 1, 1, 1, 1}, rhs[]{4, 1, 1};
+    char senses[]{SOLVER_LESS_EQUAL, SOLVER_GREATER_EQUAL, SOLVER_LESS_EQUAL};
+    SAFE_SOLVER(s.XaddConstraints(3, 5, start, index, values, senses, rhs, nullptr))
+    SAFE_SOLVER(s.setEnvMethod(SOLVER_PRIMAL_SIMPLEX))
+    SAFE_SOLVER(s.reoptimize(SOLVER_DUAL_SIMPLEX))
+    optimal(s, 4.5);
+    int method, threads;
+    SAFE_SOLVER(s.getEnvMethod(&method))
+    SAFE_SOLVER(s.getThreads(&threads))
+    REQUIRE(method == SOLVER_PRIMAL_SIMPLEX && threads == 1);
+    double dual[3], slack;
+    SAFE_SOLVER(s.getDual(0, 3, dual))
+    near(dual[0], 0.5); near(dual[1], 0); near(dual[2], 2.5);
+    SAFE_SOLVER(s.getSlack(1, 1, &slack))
+    near(slack, -1.5);
+    double bound = 2;
+    SAFE_SOLVER(s.setRhs(2, 1, &bound))
+    SAFE_SOLVER(s.optimize())
+    optimal(s, 7);
+    int nz = 0;
+    SAFE_SOLVER(s.getVars(&nz, nullptr, nullptr, nullptr, 1, 1))
+    REQUIRE(nz == 3);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void binaryOnly(Solver &environment) {
+    // The relaxation is 1.5 even with the [0,1] bounds, so dropping B changes the answer.
+    Solver s{};
+    s.getEnv(&environment);
+    double cost[]{1, 1}, upper[]{1, 1};
+    char types[]{SOLVER_BINARY, SOLVER_BINARY};
+    SAFE_SOLVER(s.newModel("binary", 2, cost, nullptr, upper, types, nullptr))
+    int columns[]{0, 1};
+    double values[]{2, 2};
+    SAFE_SOLVER(s.addConstraint(2, columns, values, SOLVER_LESS_EQUAL, 3, nullptr))
+    SAFE_SOLVER(s.setModelSense(SOLVER_MAX_SENSE))
+    SAFE_SOLVER(s.mipOptimize())
+    optimal(s, 1);
+    SAFE_SOLVER(s.setEnvCutoff(2))
+    SAFE_SOLVER(s.mipOptimize())
+    int status;
+    SAFE_SOLVER(s.getStatus(&status))
+    REQUIRE(status == SOLVER_CUTOFF || status == SOLVER_MIP_INFEASIBLE);
+    SAFE_SOLVER(s.setEnvCutoff(SOLVER_INFINITY))
+    SAFE_SOLVER(s.mipOptimize())
+    optimal(s, 1);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void integerEdits(Solver &environment) {
+    Solver s{}, child{};
+    s.getEnv(&environment);
+    double cost[]{2, 3}, a[]{1, 1};
+    int cols[]{0, 1}, row = 0;
+    SAFE_SOLVER(s.newModel("edits", 2, cost, nullptr, nullptr, nullptr, nullptr))
+    SAFE_SOLVER(s.addConstraint(2, cols, a, SOLVER_GREATER_EQUAL, 1.5, nullptr))
+    SAFE_SOLVER(s.updateModel())
+    int nz, start, index[2];
+    double rowValues[2];
+    SAFE_SOLVER(s.getConstraints(&nz, &start, index, rowValues, 0, 1))
+    REQUIRE(nz == 2);
+    double replacement = 2;
+    SAFE_SOLVER(s.changeCoeffs(1, &row, cols, &replacement))
+    SAFE_SOLVER(s.updateModel())
+    SAFE_SOLVER(s.getConstraints(&nz, &start, index, rowValues, 0, 1))
+    REQUIRE(nz == 2);
+    near(rowValues[index[0] == 0 ? 0 : 1], replacement);
+    SAFE_SOLVER(s.changeCoeffs(1, &row, cols, a))
+    SAFE_SOLVER(s.reoptimize())
+    optimal(s, 3);
+    char binary[]{SOLVER_BINARY, SOLVER_BINARY};
+    SAFE_SOLVER(s.setVTypeArray(0, 2, binary))
+    SAFE_SOLVER(s.updateModel())
+#if SOLVER_TYPE == 5 || SOLVER_TYPE == 6
+    // Type changes must invalidate the LP solution before a MIP handle exists.
+    double stale;
+    REQUIRE(s.getObjVal(&stale) != 0);
+    REQUIRE(s.getX(0, 1, &stale) != 0);
+#endif
+    child.getSolver(&s);
+    double rhs = 1;
+    SAFE_SOLVER(child.setRhs(0, 1, &rhs))
+    SAFE_SOLVER(child.optimize())
+    optimal(child, 2);
+    SAFE_SOLVER(child.freeModel())
+    SAFE_SOLVER(s.mipOptimize())
+    optimal(s, 5);
+    SAFE_SOLVER(s.setRhs(0, 1, &rhs))
+    SAFE_SOLVER(s.addVar(1, &row, &replacement, 1, 0, 1, SOLVER_BINARY, nullptr))
+    SAFE_SOLVER(s.mipOptimize())
+    optimal(s, 1);
+    int added = 2;
+    SAFE_SOLVER(s.delVars(1, &added))
+    SAFE_SOLVER(s.setColUpper(0, 0))
+    SAFE_SOLVER(s.mipOptimize())
+    optimal(s, 3);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void integerColumns(Solver &environment) {
+    Solver s{};
+    s.getEnv(&environment);
+    SAFE_SOLVER(s.newModel("integer", 0, nullptr, nullptr, nullptr, nullptr, nullptr))
+    int row = 0;
+    double one = 1, two = 2;
+    char binary = SOLVER_BINARY;
+    size_t beg = 0;
+    SAFE_SOLVER(s.addConstraint(0, nullptr, nullptr, SOLVER_LESS_EQUAL, 3, nullptr))
+    SAFE_SOLVER(s.XaddVars(1, 1, &beg, &row, &one, &one, nullptr, nullptr, &binary, nullptr))
+    SAFE_SOLVER(s.addVar(1, &row, &two, 4, 0, SOLVER_INFINITY, SOLVER_INTEGER, nullptr))
+    SAFE_SOLVER(s.setModelSense(SOLVER_MAX_SENSE))
+    SAFE_SOLVER(s.setEnvTimeLimit(60))
+    SAFE_SOLVER(s.optimize())
+    optimal(s, 5);
+    // Standard MPS writers such as CPLEX convert maximization to minimization.
+    const char *file = "routeopt-test.lp";
+    REQUIRE(!std::filesystem::exists(file));
+    SAFE_SOLVER(s.write(file))
+    REQUIRE(std::filesystem::exists(file));
+    SAFE_SOLVER(s.freeModel())
+    SAFE_SOLVER(s.readModel(file))
+    std::remove(file);
+    SAFE_SOLVER(s.optimize())
+    optimal(s, 5);
+    SAFE_SOLVER(s.setModelSense(SOLVER_MIN_SENSE))
+    double costs[]{-1, -4};
+    SAFE_SOLVER(s.changeObj(0, 2, costs))
+    SAFE_SOLVER(s.updateModel())
+    file = "routeopt-test.mps";
+    REQUIRE(!std::filesystem::exists(file));
+    SAFE_SOLVER(s.write(file))
+    REQUIRE(std::filesystem::exists(file));
+    SAFE_SOLVER(s.freeModel())
+    SAFE_SOLVER(s.readModel(file))
+    std::remove(file);
+    SAFE_SOLVER(s.optimize())
+    optimal(s, -5);
+    SAFE_SOLVER(s.freeModel())
+}
+
+static void statuses(Solver &environment) {
+    Solver s{};
+    s.getEnv(&environment);
+    double cost = -1;
+    SAFE_SOLVER(s.newModel("statuses", 1, &cost, nullptr, nullptr, nullptr, nullptr))
+    int col = 0, status;
+    double v = 1;
+    SAFE_SOLVER(s.addConstraint(1, &col, &v, SOLVER_LESS_EQUAL, -1, nullptr))
+    SAFE_SOLVER(s.optimize())
+    SAFE_SOLVER(s.getStatus(&status))
+    REQUIRE(status == SOLVER_MIP_INFEASIBLE || status == SOLVER_INF_OR_UNBD);
+    int count;
+    SAFE_SOLVER(s.getSolCount(&count))
+    REQUIRE(count == 0);
+    SAFE_SOLVER(s.delConstraints(1, &col))
+    SAFE_SOLVER(s.optimize())
+    SAFE_SOLVER(s.getStatus(&status))
+    REQUIRE(status == SOLVER_UNBOUNDED || status == SOLVER_INF_OR_UNBD);
+    SAFE_SOLVER(s.freeModel())
+}
+
+int main() {
+    Solver env{};
+    SAFE_SOLVER(env.loadEnv(nullptr))
+    SAFE_SOLVER(env.setEnvOutputFlag(0, true))
+    SAFE_SOLVER(env.setEnvThreads(1, true))
+    SAFE_SOLVER(env.setEnvInfUnbdInfo(1, true))
+    SAFE_SOLVER(env.setEnvMIPGap(1e-9, true))
+    SAFE_SOLVER(env.setEnvFeasibilityTol(1e-7, true))
+    SAFE_SOLVER(env.setEnvIntFeasTol(1e-7, true))
+    columnGeneration(env);
+    master(env);
+    maximization(env);
+    binaryOnly(env);
+    integerEdits(env);
+    integerColumns(env);
+    statuses(env);
+    env.freeEnv();
+    std::cout << "PASS: LP, basis, edits, duals, MIP, cutoff, MPS and statuses\n";
+}

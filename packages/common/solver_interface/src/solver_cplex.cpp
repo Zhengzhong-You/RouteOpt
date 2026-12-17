@@ -5,12 +5,127 @@
  * License: GPL-3.0
  */
 
-#include "solver.hpp"
-#include <vector>
-
+#include "native.hpp"
+#include <ilcplex/cplexx.h>
+#include <limits>
 
 namespace RouteOpt {
-#if SOLVER_TYPE == 1
+    namespace {
+        std::vector<char> rowSenses(int n, const char *s) {
+            std::vector<char> result(n);
+            for (int k = 0; k < n; ++k)
+                result[k] = s[k] == '=' ? 'E' : s[k] == '<' ? 'L' : 'G';
+            return result;
+        }
+
+        bool isMip(CPXENVptr env, CPXLPptr p) {
+            return CPXgetprobtype(env, p) != CPXPROB_LP;
+        }
+
+        int relaxIfContinuous(CPXENVptr env, CPXLPptr p) {
+            if (isMip(env, p) && !CPXgetnumint(env, p) && !CPXgetnumbin(env, p))
+                return CPXchgprobtype(env, p, CPXPROB_LP);
+            return 0;
+        }
+
+        template<class T>
+        int starts(int n, size_t nz, size_t *beg, std::vector<T> &out) {
+            if (nz > std::numeric_limits<T>::max() || (nz && !beg)) return -1;
+            if (nz) std::copy_n(beg, n, out.begin());
+            return 0;
+        }
+    }
+
+    int Solver::loadEnv(const char *log) {
+        int error;
+        activeModel = std::make_shared<SOLVERmodel *>(nullptr);
+        env = CPXopenCPLEX(&error);
+        return error || !log ? error : CPXsetlogfilename(env, log, "w");
+    }
+
+    void Solver::freeEnv() { CPXcloseCPLEX(&env); }
+    int Solver::freeModel() { return model ? CPXfreeprob(env, &model) : 0; }
+
+    SOLVERmodel *Solver::copyModel() const {
+        int error;
+        CPXLPptr copy = CPXcloneprob(env, model, &error);
+        if (error) throw std::runtime_error("CPXcloneprob failed: " + std::to_string(error));
+        return copy;
+    }
+
+    int Solver::newModel(const char *name, int n, double *obj, double *lb, double *ub, char *kind, char **names) {
+        int error;
+        options = defaults;
+        settingsChanged = true;
+        available = false;
+        model = CPXcreateprob(env, &error, name);
+        if (error || !n) return error;
+        ROUTEOPT_CHECK(CPXnewcols(env, model, n, obj, lb, ub, nullptr, names));
+        return kind ? setVTypeArray(0, n, kind) : 0;
+    }
+
+    int Solver::readModel(const char *file) {
+        ROUTEOPT_CHECK(newModel("read", 0, nullptr, nullptr, nullptr, nullptr, nullptr));
+        return CPXreadcopyprob(env, model, file, nullptr);
+    }
+
+    int Solver::solve(int method) const {
+        auto p = model;
+        bool mip = isMip(env, p);
+        int error;
+        if (settingsChanged || lastMethod != (mip ? MIP_METHOD : method) || *activeModel != model) {
+            ROUTEOPT_CHECK(CPXsetintparam(env, CPX_PARAM_SCRIND, options.output));
+            ROUTEOPT_CHECK(CPXsetintparam(env, CPX_PARAM_THREADS, options.threads));
+            ROUTEOPT_CHECK(CPXsetdblparam(env, CPX_PARAM_TILIM, std::min(options.seconds, CPX_INFBOUND)));
+            ROUTEOPT_CHECK(CPXsetdblparam(env, CPX_PARAM_EPGAP, options.gap));
+            ROUTEOPT_CHECK(CPXsetdblparam(env, CPX_PARAM_EPINT, options.integrality));
+            ROUTEOPT_CHECK(CPXsetdblparam(env, CPX_PARAM_EPRHS, options.feasibility));
+            int algorithm = method == SOLVER_BARRIER ? CPX_ALG_BARRIER :
+                            method == SOLVER_PRIMAL_SIMPLEX ? CPX_ALG_PRIMAL : CPX_ALG_DUAL;
+            ROUTEOPT_CHECK(CPXsetintparam(env, CPX_PARAM_LPMETHOD, algorithm));
+            ROUTEOPT_CHECK(CPXsetintparam(env, CPX_PARAM_SOLUTIONTYPE,
+                !mip && method == SOLVER_BARRIER && options.crossover == 0 ? CPX_NONBASIC_SOLN : CPX_AUTO_SOLN));
+            ROUTEOPT_CHECK(CPXsetdblparam(env, CPX_PARAM_CUTUP,
+                mip && CPXgetobjsen(env, p) == CPX_MIN ? std::min(CPX_INFBOUND, options.cutoff) : CPX_INFBOUND));
+            ROUTEOPT_CHECK(CPXsetdblparam(env, CPX_PARAM_CUTLO,
+                mip && CPXgetobjsen(env, p) == CPX_MAX && options.cutoff != SOLVER_INFINITY ? options.cutoff : -CPX_INFBOUND));
+            *activeModel = model;
+            settingsChanged = false;
+            lastMethod = mip ? MIP_METHOD : method;
+        }
+        error = mip ? CPXmipopt(env, p) : CPXlpopt(env, p);
+        if (error == CPXERR_RESTRICTED_VERSION)
+            std::cerr << "CPLEX Community Edition size limit exceeded (" << CPXgetnumrows(env, p) << " rows, "
+                      << CPXgetnumcols(env, p) << " columns). See https://www.ibm.com/support/pages/node/138207\n";
+        if (error) return error;
+        const int code = CPXgetstat(env, p);
+        switch (code) {
+            case CPX_STAT_OPTIMAL:
+            case CPXMIP_OPTIMAL:
+            case CPXMIP_OPTIMAL_TOL: status = SOLVER_OPTIMAL; break;
+            case CPX_STAT_INFEASIBLE:
+            case CPXMIP_INFEASIBLE: status = SOLVER_MIP_INFEASIBLE; break;
+            case CPX_STAT_UNBOUNDED:
+            case CPXMIP_UNBOUNDED: status = SOLVER_UNBOUNDED; break;
+            case CPX_STAT_INForUNBD:
+            case CPXMIP_INForUNBD: status = SOLVER_INF_OR_UNBD; break;
+            case CPX_STAT_ABORT_TIME_LIM:
+            case CPXMIP_TIME_LIM_FEAS:
+            case CPXMIP_TIME_LIM_INFEAS: status = SOLVER_TIME_LIMIT; break;
+            case CPX_STAT_NUM_BEST: status = SOLVER_NUMERIC; break;
+            default: status = SOLVER_INTERRUPTED;
+        }
+        available = status == SOLVER_OPTIMAL || code == CPXMIP_TIME_LIM_FEAS;
+        if (available && options.cutoff != SOLVER_INFINITY) {
+            double obj;
+            ROUTEOPT_CHECK(CPXgetobjval(env, p, &obj));
+            if ((obj - options.cutoff) * CPXgetobjsen(env, p) > 0) {
+                available = false;
+                if (status == SOLVER_OPTIMAL) status = SOLVER_CUTOFF;
+            }
+        }
+        return 0;
+    }
 
     int Solver::getSlack(int first, int len, double *const values) const {
         return CPXgetslack(env, model, values, first, first + len - 1);
@@ -18,10 +133,6 @@ namespace RouteOpt {
 
     int Solver::getDual(int first, int len, double *const values) const {
         return CPXgetpi(env, model, values, first, first + len - 1);
-    }
-
-    int Solver::getCrossOver(int *const valueP) const {
-        return CPXgetintparam(env, CPXPARAM_SolutionType, valueP);
     }
 
     int Solver::getNumRow(int *const valueP) const {
@@ -34,144 +145,12 @@ namespace RouteOpt {
         return 0;
     }
 
-    int Solver::getStatus(int *const valueP) const {
-        *valueP = CPXgetstat(env, model);
-        return 0;
-    }
-
-    int Solver::delConstraints(int len, int *const cind) {
-        int numRows = CPXgetnumrows(env, model);
-
-        std::vector<int> delstat(numRows, 0);
-
-        for (int i = 0; i < len; i++) delstat[cind[i]] = 1;
-
-        int status = CPXdelsetrows(env, model, delstat.data());
-        return status;
-    }
-
-    int Solver::reoptimize(int method) const {
-        int error;
-        int now_method;
-        CPXgetintparam(env, CPX_PARAM_LPMETHOD, &now_method);
-        if (now_method != method) {
-            error = CPXsetintparam(env, CPX_PARAM_LPMETHOD, method);
-            if (error) return error;
-        }
-
-        error = CPXlpopt(env, model);
-
-        if (error) return error;
-
-        if (now_method != method) {
-            error = CPXsetintparam(env, CPX_PARAM_LPMETHOD, now_method);
-            if (error) return error;
-        }
-        return 0;
-    }
-
-    int Solver::optimize() {
-        return CPXlpopt(env, model);
-    }
-
-    int Solver::mipOptimize() {
-        return CPXmipopt(env, model);
-    }
-
-    SOLVERmodel Solver::copyModel() const {
-        int status_p;
-        CPXLPptr newModel = CPXcloneprob(env, model, &status_p);
-        if (status_p)
-          throw std::runtime_error("Failed to std::copy model: " + std::to_string(status_p));
-        return newModel;
-    }
-
-    int Solver::freeModel() {
-        int error = CPXfreeprob(env, &model);
-        model = nullptr;
-        return error;
-    }
-
-    int Solver::loadEnv(const char *const logfilename) {
-        int status;
-
-        env = CPXopenCPLEX(&status);
-        if (status) return status;
-
-        status = CPXsetlogfilename(env, logfilename, "w");
-        return status;
-    }
-
-    int Solver::setEnvThreads(int value, bool if_model_free) {
-        return CPXsetintparam(env, CPXPARAM_Threads, value);
-    }
-
-    int Solver::getThreads(int *const valueP) const {
-        return CPXgetintparam(env, CPXPARAM_Threads, valueP);
-    }
-
-    int Solver::setEnvOutputFlag(int value, bool if_model_free) {
-        return CPXsetintparam(env, CPXPARAM_ScreenOutput, value);
-    }
-
-    int Solver::setEnvInfUnbdInfo(int value, bool if_model_free) {
-        return 0; //disable this one in cplex
-    }
-
-    int Solver::setEnvMIPGap(double value, bool if_model_free) {
-        return CPXsetdblparam(env, CPXPARAM_MIP_Tolerances_MIPGap, value);
-    }
-
-    int Solver::setEnvFeasibilityTol(double value, bool if_model_free){
-      return CPXsetdblparam(env, CPXPARAM_EpRHS, value);
-      }
-
-    int Solver::setEnvIntFeasTol(double value, bool if_model_free) {
-        return CPXsetdblparam(env, CPXPARAM_MIP_Tolerances_Integrality, value);
-    }
-
-    int Solver::newModel(const char *const Pname, int numvars,
-                         double *const obj, double *const lb, double *const ub, char *const vtype,
-                         char **const varnames) {
-        int status;
-        model = CPXcreateprob(env, &status, Pname);
-        if (status) return status;
-
-        status = CPXnewcols(env, model, numvars, obj, lb, ub, vtype, varnames);
-        return status;
-    }
-
-    int Solver::addConstraints(int numconstrs, int numnz,
-                               int *const cbeg, int *const cind, double *const cval,
-                               char *const sense, double *const rhs, char **const constrnames) {
-        return CPXaddrows(env, model, 0, numconstrs, numnz, rhs, sense, cbeg, cind, cval, nullptr, constrnames);
-    }
-
-    int Solver::updateModel() {
-        return 0; //do nothing
-    }
-
     int Solver::write(const char *filename) const {
         return CPXwriteprob(env, model, filename, nullptr);
     }
 
-    int Solver::delVars(int len, int *const ind) {
-        int numCols = CPXgetnumcols(env, model);
-
-        std::vector<int> delstat(numCols, 0);
-
-        for (int i = 0; i < len; i++) delstat[ind[i]] = 1;
-
-        int status = CPXdelsetcols(env, model, delstat.data());
-        return status;
-    }
-
-    void Solver::freeEnv() {
-        CPXcloseCPLEX(&env);
-    }
-
     int Solver::getObjVal(double *const valueP) const {
-        return CPXgetobjval(env, model, valueP);
+        return available ? CPXgetobjval(env, model, valueP) : -1;
     }
 
     int Solver::getObj(int first, int len, double *const values) const {
@@ -186,334 +165,16 @@ namespace RouteOpt {
         return CPXgetx(env, model, values, first, first + len - 1);
     }
 
-    void Solver::getSolver(Solver *const solver) {
-        model = solver->copyModel();
-        env = solver->env;
-    }
-
-    void Solver::getEnv(Solver *const solver) {
-        env = solver->env;
-    }
-
     int Solver::getRC(int first, int len, double *const values) const {
         return CPXgetdj(env, model, values, first, first + len - 1);
-    }
-
-    int Solver::changeObj(int first, int len, double *const values) {
-        std::vector<int> indices(len);
-        for (int i = 0; i < len; i++) indices[i] = first + i;
-        return CPXchgobj(env, model, len, indices.data(), values);
-    }
-
-    int Solver::setRhs(int first, int len, char *sense, double *const values) {
-        std::vector<int> indices(len);
-        for (int i = 0; i < len; i++) indices[i] = first + i;
-        int error = CPXchgrhs(env, model, len, indices.data(), values);
-        error += CPXchgsense(env, model, len, indices.data(), sense);
-        return error;
-    }
-
-    int Solver::setRhs(int first, int len, double *const values) {
-        std::vector<int> indices(len);
-        for (int i = 0; i < len; i++) indices[i] = first + i;
-        return CPXchgrhs(env, model, len, indices.data(), values);
     }
 
     int Solver::changeCoeffs(int cnt, int *const cind, int *const vind, double *const val) {
         return CPXchgcoeflist(env, model, cnt, cind, vind, val);
     }
 
-    int Solver::XchangeCoeffs(size_t cnt, int *const cind, int *const vind, double *const val) {
-        return CPXXchgcoeflist(env, model, cnt, cind, vind, val);
-    }
-
-    int Solver::addConstraint(int numnz, int *const cind, double *const cval, char sense, double rhs,
-                              const char *const constrname) {
-        std::vector<int> cmatbeg(1, 0);
-        return CPXaddrows(env, model, 0, 1, numnz, &rhs, &sense, cmatbeg.data(), cind, cval, nullptr, nullptr);
-    }
-
-    int Solver::addVars(int numvars, int numnz, int *const vbeg, int *const vind, double *const vval, double *const obj,
-                        double *const lb, double *const ub, char *const vtype, char **const varnames) {
-        return CPXaddcols(env, model, numvars, numnz, obj, vbeg, vind, vval, lb, ub, varnames);
-    }
-
-    int Solver::addVar(int numnz, int *const vind, double *const vval, double obj, double lb, double ub, char vtype,
-                       const char *const varname) {
-        std::vector<int> vbeg(1, 0);
-        return CPXaddcols(env, model, 1, numnz, &obj, vbeg.data(), vind, vval, &lb, &ub, nullptr);
-    }
-
-    int Solver::XaddVars(int numvars,
-                         size_t numnz,
-                         size_t *const vbeg,
-                         int *const vind,
-                         double *const vval,
-                         double *const obj,
-                         double *const lb,
-                         double *const ub,
-                         char *const vtype,
-                         char **const varnames) {
-        return CPXXaddcols(env, model, numvars, numnz, obj,
-                           reinterpret_cast<const CPXNNZ *>(vbeg), vind, vval, lb, ub, varnames);
-    }
-
-    int Solver::XaddConstraints(int numconstrs, size_t numnz, size_t *const cbeg, int *const cind, double *const cval,
-                               char *const sense, double *const rhs, char **const constrnames) {
-        return CPXXaddrows(env, model, 0, numconstrs, (int) numnz, rhs, sense,
-                           reinterpret_cast<const CPXNNZ *>(cbeg), cind, cval, nullptr, constrnames);
-    }
-
-    int Solver::getConstraints(int *const numnzP,
-                               int *const cbeg,
-                               int *const cind,
-                               double *const cval,
-                               int start,
-                               int len) const {
-        int matspace, surplus_p;
-        if (cbeg == nullptr) {
-            matspace = 0;
-            int error = CPXgetrows(env,
-                                   model,
-                                   numnzP,
-                                   cbeg,
-                                   cind,
-                                   cval,
-                                   matspace,
-                                   &surplus_p,
-                                   start,
-                                   start + len - 1);
-            if (error == CPXERR_NEGATIVE_SURPLUS) {
-                *numnzP = -surplus_p;
-                return 0;
-            } else {
-                return error;
-            }
-        } else {
-            matspace = *numnzP;
-            int error = CPXgetrows(env,
-                                   model,
-                                   numnzP,
-                                   cbeg,
-                                   cind,
-                                   cval,
-                                   matspace,
-                                   &surplus_p,
-                                   start,
-                                   start + len - 1);
-            return error;
-        }
-    }
-
-    int Solver::getVars(int *const numnzP, int *const vbeg, int *const vind, double *const vval, int start,
-                        int len) const {
-        int matspace, surplus_p;
-
-        if (vbeg == nullptr) {
-            matspace = 0;
-            int error = CPXgetcols(env,
-                                   model,
-                                   numnzP,
-                                   vbeg,
-                                   vind,
-                                   vval,
-                                   matspace,
-                                   &surplus_p,
-                                   start,
-                                   start + len - 1);
-            if (error == CPXERR_NEGATIVE_SURPLUS) {
-                *numnzP = -surplus_p;
-                return 0;
-            } else {
-                return error;
-            }
-        } else {
-            matspace = *numnzP;
-            int error = CPXgetcols(env,
-                                   model,
-                                   numnzP,
-                                   vbeg,
-                                   vind,
-                                   vval,
-                                   matspace,
-                                   &surplus_p,
-                                   start,
-                                   start + len - 1);
-            return error;
-        }
-    }
-
-    int Solver::XgetConstraints(size_t *const numnzP,
-                                size_t *const cbeg,
-                                int *const cind,
-                                double *const cval,
-                                int start,
-                                int len) const {
-        CPXNNZ matspace, surplus_p;
-
-        if (cbeg == nullptr) {
-            matspace = 0;
-            int error = CPXXgetrows(env,
-                                    model,
-                                    (CPXNNZ *) numnzP,
-                                    reinterpret_cast<CPXNNZ *>(cbeg),
-                                    cind,
-                                    cval,
-                                    matspace,
-                                    &surplus_p,
-                                    start,
-                                    start + len - 1);
-            if (error == CPXERR_NEGATIVE_SURPLUS) {
-                *numnzP = -surplus_p;
-                return 0;
-            } else {
-                return error;
-            }
-        } else {
-            matspace = *numnzP;
-            int error = CPXXgetrows(env,
-                                    model,
-                                    (CPXNNZ *) numnzP,
-                                    reinterpret_cast<CPXNNZ *>(cbeg),
-                                    cind,
-                                    cval,
-                                    matspace,
-                                    &surplus_p,
-                                    start,
-                                    start + len - 1);
-            return error;
-        }
-    }
-
-    int Solver::XgetVars(size_t *const numnzP,
-                         size_t *const vbeg,
-                         int *const vind,
-                         double *const vval,
-                         int start,
-                         int len) const {
-        CPXNNZ matspace, surplus_p;
-
-        if (vbeg == nullptr) {
-            matspace = 0;
-            int error = CPXXgetcols(env,
-                                    model,
-                                    (CPXNNZ *) numnzP,
-                                    reinterpret_cast<CPXNNZ *>(vbeg),
-                                    vind,
-                                    vval,
-                                    matspace,
-                                    &surplus_p,
-                                    start,
-                                    start + len - 1);
-            if (error == CPXERR_NEGATIVE_SURPLUS) {
-                *numnzP = -surplus_p;
-                return 0;
-            } else {
-                return error;
-            }
-        } else {
-            matspace = *numnzP;
-            int error = CPXXgetcols(env,
-                                    model,
-                                    (CPXNNZ *) numnzP,
-                                    reinterpret_cast<CPXNNZ *>(vbeg),
-                                    vind,
-                                    vval,
-                                    matspace,
-                                    &surplus_p,
-                                    start,
-                                    start + len - 1);
-            return error;
-        }
-    }
-
-    int Solver::setEnvCrossOver(int value) const {
-        if (value == SOLVER_CROSSOVER_DOWN) {
-            return CPXsetintparam(env, CPXPARAM_SolutionType, CPX_NONBASIC_SOLN);
-        }
-        CPXsetintparam(env, CPXPARAM_SolutionType, CPX_BASIC_SOLN);
-        return CPXsetintparam(env, CPXPARAM_Barrier_Crossover, value);
-    }
-
-    int Solver::setEnvCutoff(double value) {
-        return CPXsetdblparam(env, CPX_PARAM_CUTUP, value);
-    }
-
-    int Solver::setVTypeArray(int first, int len, char *const newvalues) {
-        std::vector<int> indices(len);
-        for (int i = 0; i < len; i++) indices[i] = first + i;
-        return CPXchgctype(env, model, len, indices.data(), newvalues);
-    }
-
-    int Solver::setEnvMethod(int value) const {
-        return CPXsetintparam(env, CPXPARAM_LPMethod, value);
-    }
-
-    int Solver::getEnvMethod(int *value) const {
-        return CPXgetintparam(env, CPXPARAM_LPMethod, value);
-    }
-
-    int Solver::setEnvTimeLimit(double value) {
-        return CPXsetdblparam(env, CPXPARAM_TimeLimit, value);
-    }
-
-    int Solver::setModelSense(int value) {
-        return CPXchgobjsen(env, model, value);
-    }
-
-    int Solver::setVBasis(int first, int len, int *vbasis) {
-        return CPXcopybase(env, model, vbasis, nullptr);
-    }
-
-    int Solver::setCBasis(int first, int len, int *cbasis) {
-        return CPXcopybase(env, model, nullptr, cbasis);
-    }
-
-    int Solver::getVBasis(int first, int len, int *vbasis) const {
-        return CPXgetbase(env, model, vbasis, nullptr);
-    }
-
-    int Solver::getCBasis(int first, int len, int *cbasis) const {
-        return CPXgetbase(env, model, nullptr, cbasis);
-    }
-
-    int Solver::getSense(int first, int len, char *sense) {
-        return CPXgetsense(env, model, sense, first, first + len - 1);
-    }
-
-    int Solver::setColLower(int col, double value) {
-        return CPXchgbds(env, model, 1, &col, "L", &value);
-    }
-
-    int Solver::setColUpper(int col, double value) {
-        return CPXchgbds(env, model, 1, &col, "U", &value);
-    }
-
-    int Solver::getColLower(int col, double* value) {
-        return CPXgetlb(env, model, value, col, col);
-    }
-
-    int Solver::getColUpper(int col, double* value) {
-        return CPXgetub(env, model, value, col, col);
-    }
-
-    int Solver::removeColLower(int col) {
-        double value = -CPX_INFBOUND;
-        return CPXchgbds(env, model, 1, &col, "L", &value);
-    }
-
-    int Solver::removeColUpper(int col) {
-        double value = CPX_INFBOUND;
-        return CPXchgbds(env, model, 1, &col, "U", &value);
-    }
-
     int Solver::getCoeff(int row, int col, double &value) const {
         return CPXgetcoef(env, model, row, col, &value);
-    }
-
-    int Solver::getSolCount(int *valueP) const {
-        *valueP = CPXgetsolnpoolnumsolns(env, model);
-        return 0;
     }
 
     int Solver::getObjFromPool(int sol, double *valueP) const {
@@ -524,12 +185,155 @@ namespace RouteOpt {
         return CPXgetsolnpoolx(env, model, i, values, first, first + len - 1);
     }
 
-    int Solver::readModel(const char *filename) {
-        int status;
-        model = CPXcreateprob(env, &status, nullptr);
-        if (status) return status;
-        status = CPXreadcopyprob(env, model, filename, nullptr);
-        return status;
+    int Solver::getSolCount(int *v) const {
+        *v = available && isMip(env, model) ? CPXgetsolnpoolnumsolns(env, model) : static_cast<int>(available);
+        return 0;
     }
-#endif
+
+    int Solver::changeObj(int i, int n, double *v) {
+        return CPXchgobj(env, model, n, indices(i, n).data(), v);
+    }
+    int Solver::setModelSense(int v) { settingsChanged = true; return CPXchgobjsen(env, model, v); }
+
+    int Solver::setRhs(int first, int n, char *s, double *rhs) {
+        auto ids = indices(first, n);
+        ROUTEOPT_CHECK(CPXchgrhs(env, model, n, ids.data(), rhs));
+        return CPXchgsense(env, model, n, ids.data(), rowSenses(n, s).data());
+    }
+
+    int Solver::getSense(int i, int n, char *s) {
+        ROUTEOPT_CHECK(CPXgetsense(env, model, s, i, i+n-1));
+        for (int j = 0; j < n; ++j) s[j] = s[j] == 'E' ? '=' : s[j] == 'L' ? '<' : '>';
+        return 0;
+    }
+
+    int Solver::setVTypeArray(int i, int n, char *kind) {
+        if (!n) return 0;
+        if (!isMip(env, model) && std::all_of(kind, kind+n, [](char c) { return c == 'C'; })) return 0;
+        ROUTEOPT_CHECK(CPXchgctype(env, model, n, indices(i, n).data(), kind));
+        return relaxIfContinuous(env, model);
+    }
+
+    int Solver::addConstraints(int n, int nz, int *beg, int *ind, double *val, char *s, double *rhs, char **names) {
+        std::vector<int> empty(beg ? 0 : n);
+        return CPXaddrows(env, model, 0, n, nz, rhs, rowSenses(n, s).data(),
+                          beg ? beg : empty.data(), ind, val, nullptr, names);
+    }
+
+    int Solver::addVars(int n, int nz, int *beg, int *ind, double *val, double *obj,
+                        double *lb, double *ub, char *kind, char **names) {
+        if (!nz) {
+            int first = CPXgetnumcols(env, model);
+            ROUTEOPT_CHECK(CPXnewcols(env, model, n, obj, lb, ub, nullptr, names));
+            return kind ? setVTypeArray(first, n, kind) : 0;
+        }
+        ROUTEOPT_CHECK(CPXaddcols(env, model, n, nz, obj, beg, ind, val, lb, ub, names));
+        return kind ? setVTypeArray(CPXgetnumcols(env, model)-n, n, kind) : 0;
+    }
+
+    int Solver::XaddVars(int n, size_t nz, size_t *beg, int *ind, double *val, double *obj,
+                         double *lb, double *ub, char *kind, char **names) {
+        std::vector<CPXNNZ> offsets(n);
+        ROUTEOPT_CHECK(starts(n, nz, beg, offsets));
+        ROUTEOPT_CHECK(CPXXaddcols(env, model, n, nz, obj, offsets.data(), ind, val, lb, ub, names));
+        return kind ? setVTypeArray(CPXgetnumcols(env, model)-n, n, kind) : 0;
+    }
+
+    int Solver::XaddConstraints(int n, size_t nz, size_t *beg, int *ind, double *val, char *s, double *rhs, char **names) {
+        std::vector<CPXNNZ> offsets(n);
+        ROUTEOPT_CHECK(starts(n, nz, beg, offsets));
+        return CPXXaddrows(env, model, 0, n, nz, rhs, rowSenses(n, s).data(), offsets.data(), ind, val, nullptr, names);
+    }
+
+    int Solver::XchangeCoeffs(size_t n, int *rows, int *cols, double *v) {
+        if (n > std::numeric_limits<CPXNNZ>::max()) return -1;
+        return CPXXchgcoeflist(env, model, n, rows, cols, v);
+    }
+
+    int Solver::delConstraints(int n, int *ids) {
+        if (!n) return 0;
+        std::vector<int> mask(CPXgetnumrows(env, model));
+        for (int i = 0; i < n; ++i) mask.at(ids[i]) = 1;
+        return CPXdelsetrows(env, model, mask.data());
+    }
+
+    int Solver::delVars(int n, int *ids) {
+        if (!n) return 0;
+        std::vector<int> mask(CPXgetnumcols(env, model));
+        for (int i = 0; i < n; ++i) mask.at(ids[i]) = 1;
+        ROUTEOPT_CHECK(CPXdelsetcols(env, model, mask.data()));
+        return relaxIfContinuous(env, model);
+    }
+
+    namespace {
+        template<class T, class I, class Query>
+        int matrix(CPXENVptr e, CPXLPptr p, T *nz, T *beg, int *ind, double *val, int i, int n, Query query) {
+            I count = 0, surplus = 0;
+            // In RouteOpt nz is an output. Query the required space even when callers pass an uninitialized count.
+            int error = query(e, p, &count, nullptr, nullptr, nullptr, 0, &surplus, i, i+n-1);
+            if (error && error != CPXERR_NEGATIVE_SURPLUS) return error;
+            *nz = error ? -surplus : count;
+            if (!beg) return 0;
+            std::vector<I> offsets(n);
+            ROUTEOPT_CHECK(query(e, p, &count, offsets.data(), ind, val, *nz, &surplus, i, i+n-1));
+            std::copy(offsets.begin(), offsets.end(), beg);
+            return 0;
+        }
+    }
+    int Solver::getVars(int *nz, int *beg, int *ind, double *val, int i, int n) const {
+        return matrix<int, int>(env, model, nz, beg, ind, val, i, n, CPXgetcols);
+    }
+    int Solver::getConstraints(int *nz, int *beg, int *ind, double *val, int i, int n) const {
+        return matrix<int, int>(env, model, nz, beg, ind, val, i, n, CPXgetrows);
+    }
+    int Solver::XgetVars(size_t *nz, size_t *beg, int *ind, double *val, int i, int n) const {
+        return matrix<size_t, CPXNNZ>(env, model, nz, beg, ind, val, i, n, CPXXgetcols);
+    }
+    int Solver::XgetConstraints(size_t *nz, size_t *beg, int *ind, double *val, int i, int n) const {
+        return matrix<size_t, CPXNNZ>(env, model, nz, beg, ind, val, i, n, CPXXgetrows);
+    }
+
+    int Solver::setColLower(int j, double v) {
+        v = std::max(-CPX_INFBOUND, v);
+        return CPXchgbds(env, model, 1, &j, "L", &v);
+    }
+    int Solver::setColUpper(int j, double v) {
+        v = std::min(CPX_INFBOUND, v);
+        return CPXchgbds(env, model, 1, &j, "U", &v);
+    }
+    int Solver::getColLower(int j, double *v) const {
+        ROUTEOPT_CHECK(CPXgetlb(env, model, v, j, j));
+        if (*v <= -CPX_INFBOUND) *v = -SOLVER_INFINITY;
+        return 0;
+    }
+    int Solver::getColUpper(int j, double *v) const {
+        ROUTEOPT_CHECK(CPXgetub(env, model, v, j, j));
+        if (*v >= CPX_INFBOUND) *v = SOLVER_INFINITY;
+        return 0;
+    }
+
+    int Solver::getVBasis(int i, int n, int *v) const {
+        std::vector<int> b(CPXgetnumcols(env, model));
+        ROUTEOPT_CHECK(CPXgetbase(env, model, b.data(), nullptr));
+        return readBasis(b, true, i, n, v);
+    }
+    int Solver::getCBasis(int i, int n, int *v) const {
+        std::vector<int> b(CPXgetnumrows(env, model));
+        ROUTEOPT_CHECK(CPXgetbase(env, model, nullptr, b.data()));
+        return readBasis(b, false, i, n, v);
+    }
+    int Solver::setVBasis(int i, int n, int *v) {
+        std::vector<int> cols(CPXgetnumcols(env, model)), rows(CPXgetnumrows(env, model), CPX_BASIC);
+        int error = CPXgetbase(env, model, cols.data(), rows.data());
+        if (error && error != CPXERR_NO_BASIC_SOLN) return error;
+        ROUTEOPT_CHECK(writeBasis(cols, true, i, n, v));
+        return CPXcopybase(env, model, cols.data(), rows.data());
+    }
+    int Solver::setCBasis(int i, int n, int *v) {
+        std::vector<int> cols(CPXgetnumcols(env, model)), rows(CPXgetnumrows(env, model), CPX_BASIC);
+        int error = CPXgetbase(env, model, cols.data(), rows.data());
+        if (error && error != CPXERR_NO_BASIC_SOLN) return error;
+        ROUTEOPT_CHECK(writeBasis(rows, false, i, n, v));
+        return CPXcopybase(env, model, cols.data(), rows.data());
+    }
 }

@@ -2,6 +2,46 @@
 
 Welcome to **RouteOpt 2.0** – the latest, state-of-the-art optimization framework that is now free for use! We are excited to introduce this new version, designed to deliver enhanced performance, flexibility, and ease-of-use for solving complex routing and optimization problems.
 
+## Choose an LP and MIP solver
+
+**Start with [HiGHS](https://github.com/ERGO-Code/HiGHS/releases/latest)** for an open-source build with no license setup. Gurobi remains the default. One selection controls both LP and integer solves. Each build uses only the selected solver SDK and keeps its native model alive across column generation iterations.
+
+From the repository root, run a real LP and MIP before building CVRP. The check needs CMake, a C++ compiler, the selected solver libraries and a working license where required. It runs in a temporary directory and leaves your solver choice unchanged.
+
+```sh
+python3 build.py --list-solvers
+# On macOS, install HiGHS with brew install highs
+python3 build.py --solver HIGHS --check
+```
+
+A working installation prints `100% tests passed`. The test checks LP duals, reduced costs, basis reuse, sparse edits and an LP with optimum 3 whose binary optimum is 5.
+
+| Official downloads and licenses | `--solver` | Required native libraries | Verified on macOS ARM64 |
+| --- | --- | --- | --- |
+| [HiGHS](https://github.com/ERGO-Code/HiGHS/releases/latest) | `HIGHS` | HiGHS | LP, MIP and CVRP |
+| [SCIP](https://www.scipopt.org/#download) | `SCIP` | SCIP | LP, MIP and CVRP |
+| [COIN-OR CLP](https://github.com/coin-or/Clp) / [CBC](https://github.com/coin-or/Cbc) | `CBC` or `CLP` | CLP for LP, CBC for MIP | LP, MIP and CVRP |
+| [Gurobi](https://www.gurobi.com/product/download-center/) | `GUROBI` | Gurobi | LP, MIP and CVRP |
+| [COPT](https://copt.shanshu.ai/copt) | `COPT` | COPT | LP, MIP and CVRP with a license |
+| [IBM CPLEX](https://www.ibm.com/support/pages/node/138207) | `CPLEX` | CPLEX | LP, MIP and small CVRP only, Community Edition size limit |
+| [MindOpt](https://mindopt.tech/solver) | `MINDOPT` | MindOpt | Compiled and linked only. Native adapter awaits offline validation |
+
+RouteOpt automatically detects native SDKs under `opt/<solver>` in the repository, such as `opt/highs` or `opt/copt`. Symlinks work too. For a custom installation use `CMAKE_PREFIX_PATH` for HiGHS/SCIP or the vendor's `GUROBI_HOME`, `CPLEX_HOME`, `COPT_HOME` or `MINDOPT_HOME`. [Configuration, test cases and backend limitations](packages/common/solver_interface/README.md).
+
+For COIN-OR on macOS, run `brew install cbc pkgconf` and then `python3 build.py --solver CBC --check`. Both `CLP` and `CBC` select the same backend.
+
+### Build and run CVRP
+
+```sh
+python3 build.py --solver HIGHS
+cmake -S packages/application/cvrp -B packages/application/cvrp/build -DROUTEOPT_SOLVER=HIGHS
+cmake --build packages/application/cvrp/build --config Release --parallel 4
+cd packages/application/cvrp
+./bin/cvrp tests/data/tiny-n9-k3.vrp
+```
+
+The example should report **LB = UB = 173**. With a multi-configuration generator, look for the binary under `bin/Release`. To change solvers after building dependencies, rerun the two CMake commands with the new `ROUTEOPT_SOLVER` value.
+
 ### Important Notice
 
 If you have any questions about using this repository — not just bug reports — feel free to open an issue. We typically respond within one day. However, before submitting, please check whether a similar issue has already been raised or resolved.
@@ -30,7 +70,7 @@ To get started with RouteOpt 2.0, clone the repository and follow our installati
 ## Licensing and Solver Dependencies
 
 RouteOpt is released under the GNU General Public License v3 (GPLv3).
-RouteOpt interfaces with external commercial MIP solvers (e.g., IBM ILOG CPLEX, Gurobi) through a solver-adapter layer.
+RouteOpt uses external open-source and commercial LP and MIP solvers through a common interface.
 These solvers are not distributed with RouteOpt and must be obtained separately under their respective licenses.
 Users are responsible for ensuring that their use of any third-party solver complies with the solver vendor's terms.
 The adapter-based design enables adding or substituting solver backends without modifying the core RouteOpt code.

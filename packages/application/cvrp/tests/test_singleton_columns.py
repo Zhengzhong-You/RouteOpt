@@ -68,6 +68,10 @@ class SingletonColumnsTest(unittest.TestCase):
                 self.assertIn("Process Enumeration Matrix", output)
                 self.assertTrue(any(len(route) == 1 for route in routes))
 
+    def test_solver_smoke(self):
+        # Small enough for size-limited solver editions.
+        self.check_solution(APP / "tests/data/tiny-n9-k3.vrp", 173)
+
     def test_existing_small_instance(self):
         self.check_solution(APP / "instance/P-n20-k2.vrp", 216)
 

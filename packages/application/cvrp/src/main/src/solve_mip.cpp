@@ -26,6 +26,10 @@ namespace RouteOpt::Application::CVRP {
 
         SAFE_SOLVER(solver.setEnvCutoff(SOLVER_INFINITY))
 
+        int status;
+        SAFE_SOLVER(solver.getStatus(&status))
+        if (status != SOLVER_OPTIMAL && status != SOLVER_MIP_INFEASIBLE && status != SOLVER_CUTOFF)
+            THROW_RUNTIME_ERROR("Cannot fathom node after inconclusive MIP status " + std::to_string(status));
         if_terminate = true;
     }
 

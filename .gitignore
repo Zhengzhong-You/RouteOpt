@@ -8,6 +8,16 @@
 /runs/
 /logs/runs/
 
+# Local solver SDKs, links and the selection from build.py
+/opt/
+/packages/common/solver.local
+ce_license.ini
+mindopt.lic
+fl_client.ini
+gurobi.lic
+license.key
+license.dat
+
 # CVRP build outputs
 /packages/application/cvrp/bin/
 /packages/application/cvrp/build/

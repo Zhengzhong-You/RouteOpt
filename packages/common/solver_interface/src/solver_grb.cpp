@@ -200,18 +200,13 @@ namespace RouteOpt {
         return error;
     }
 
-    void Solver::getSolver(Solver *const solver) {
+    void Solver::getSolver(const Solver *const solver) {
         model = solver->copyModel();
         env = GRBgetenv(model);
     }
 
-    void Solver::getEnv(Solver *const solver) {
+    void Solver::getEnv(const Solver *const solver) {
         env = solver->passEnv();
-    }
-
-    SOLVERenv *Solver::passEnv() const {
-        auto error = env;
-        return error;
     }
 
     int Solver::getRC(int first, int len, double *const values) const {
@@ -417,7 +412,8 @@ namespace RouteOpt {
     }
 
     int Solver::getSolFromPool(int i, int first, int len, double *values) const {
-        return GRBgetdblattrarray(model, "Xn", first, len, values);
+        int error = GRBsetintparam(GRBgetenv(model), "SolutionNumber", i);
+        return error ? error : GRBgetdblattrarray(model, "Xn", first, len, values);
     }
 
     int Solver::readModel(const char *filename) {
